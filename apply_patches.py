@@ -399,29 +399,79 @@ def patch_flux3_engine(version_dir: Path):
     print(f"[+] Patched flux3_engine.py for 16GB Macs")
     return True
 
-def install_storyboard_enhancements(version_dir: Path):
-    import shutil
-    repo = Path("/Users/mk/MacStudioMLX")
-    files_to_sync = [
-        ("storyboard.py", version_dir / "storyboard.py"),
-        ("storyboard_planner.py", version_dir / "storyboard_planner.py"),
-        ("i18n.py", version_dir / "i18n.py"),
-        ("i18n/studio/en.json", version_dir / "i18n" / "studio" / "en.json"),
-        ("webapp/js/storyboard.js", version_dir / "webapp" / "js" / "storyboard.js"),
-        ("webapp/style/panel.css", version_dir / "webapp" / "style" / "panel.css"),
-        ("webapp/index.html", version_dir / "webapp" / "index.html"),
-        ("webapp/js/queue.js", version_dir / "webapp" / "js" / "queue.js"),
-        ("webapp/js/stage.js", version_dir / "webapp" / "js" / "stage.js"),
-        ("webapp/js/stage.js", version_dir / "webapp" / "js" / "stage.js"),
-    ]
-    for rel_src, dst in files_to_sync:
-        src = repo / rel_src
-        if src.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
-            print(f"[+] Synced {rel_src} -> {dst}")
-        else:
-            print(f"[-] Source {src} not found")
+def patch_stage_js(version_dir: Path):
+    path = version_dir / "webapp" / "js" / "stage.js"
+    if not path.is_file():
+        return False
+    content = path.read_text(encoding="utf-8")
+    old_block = '''  if (!invalidReason && flux3 && _IMG_HOST_RAM_GB < 32) {
+    const aspect = (document.getElementById('imgStudioAspect') || {}).value || '';
+    if (!aspect.endsWith('s') || refsCount > 1) {
+      invalidReason = T('stage.on_a_24_gb_mac', 'On a 24 GB Mac, choose Q4, a small image size and at most one reference.');
+    }
+  }'''
+    if old_block in content:
+        content = content.replace(old_block, '  // FLUX 3 restriction removed for 16GB Macs', 1)
+        path.write_text(content, encoding="utf-8")
+        print("[+] Patched stage.js (removed 24GB FLUX 3 block)")
+    return True
+
+def patch_queue_js(version_dir: Path):
+    path = version_dir / "webapp" / "js" / "queue.js"
+    if not path.is_file():
+        return False
+    content = path.read_text(encoding="utf-8")
+    changed = False
+    old_btn = "document.getElementById('loadParamsBtn').disabled = !(o && o.has_sidecar) || isPhoto || isAudio;"
+    new_btn = "document.getElementById('loadParamsBtn').disabled = !(o && o.has_sidecar) || isPhoto;"
+    if old_btn in content:
+        content = content.replace(old_btn, new_btn, 1)
+        changed = True
+    anchor = "  // A One Shot reopens as One Shot, before any other branch reads `p` ("
+    music_block = '''  // Music sidecars: restore into Music Studio
+  if (data && (data.engine === 'music' || (p && p.mode === 'music') || (data.output && String(data.output).endsWith('.wav')))) {
+    const wf = document.querySelector('[data-workflow="music"]');
+    if (wf) wf.click();
+    if (p || data) {
+      if (typeof setMusicComposerMode === 'function') setMusicComposerMode('custom');
+      const titleEl = document.getElementById('musicTitle');
+      if (titleEl && (p?.music_title || data?.title)) { titleEl.value = p?.music_title || data?.title || ''; }
+      const styleEl = document.getElementById('musicStyle');
+      if (styleEl && (p?.music_style || data?.style)) { styleEl.value = p?.music_style || data?.style || ''; }
+      const lyricsEl = document.getElementById('musicLyricsRaw') || document.getElementById('musicLyrics');
+      if (lyricsEl && (p?.music_lyrics || data?.lyrics)) {
+        lyricsEl.value = p?.music_lyrics || data?.lyrics || '';
+        if (typeof musicLyricsRawChanged === 'function') musicLyricsRawChanged();
+      }
+      const instEl = document.getElementById('musicInstrumental');
+      if (instEl && typeof (p?.music_instrumental ?? data?.instrumental) !== 'undefined') {
+        instEl.checked = !!(p?.music_instrumental ?? data?.instrumental);
+      }
+      if (typeof musicFormChanged === 'function') musicFormChanged();
+    }
+    _flashActionDone('loadParamsBtn', T('queue.loaded', 'Loaded'));
+    return;
+  }
+'''
+    if anchor in content and "// Music sidecars: restore into Music Studio" not in content:
+        content = content.replace(anchor, music_block + anchor, 1)
+        changed = True
+    if changed:
+        path.write_text(content, encoding="utf-8")
+        print("[+] Patched queue.js (music Params restore)")
+    return True
+
+def patch_i18n_py(version_dir: Path):
+    path = version_dir / "i18n.py"
+    if not path.is_file():
+        return False
+    content = path.read_text(encoding="utf-8")
+    old_line = '        if placeholders(v) - placeholders(ent.get("text")):'
+    new_line = '        ent_text = ent.get("text") if isinstance(ent, dict) else str(ent)\n        if placeholders(v) - placeholders(ent_text):'
+    if old_line in content:
+        content = content.replace(old_line, new_line, 1)
+        path.write_text(content, encoding="utf-8")
+        print("[+] Patched i18n.py placeholder handling")
     return True
 
 def install_arabic_catalog(version_dir: Path):
@@ -438,6 +488,9 @@ def install_arabic_catalog(version_dir: Path):
     dst_dir = version_dir / "i18n" / "studio"
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst = dst_dir / "ar.json"
+    if src.resolve() == dst.resolve():
+        print(f"[=] Arabic catalog already in place at {dst}")
+        return True
     shutil.copyfile(src, dst)
     print(f"[+] Installed Arabic catalog to {dst}")
     return True
@@ -455,8 +508,10 @@ def main():
     patch_engines_js(target_path)
     patch_flux3_engine(target_path)
     patch_flux3_worker(target_path)
+    patch_stage_js(target_path)
+    patch_queue_js(target_path)
+    patch_i18n_py(target_path)
     install_arabic_catalog(target_path)
-    install_storyboard_enhancements(target_path)
 
     print(f"[✔] All patches applied to {target_path.name}")
 

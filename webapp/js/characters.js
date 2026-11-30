@@ -138,14 +138,7 @@ function musicFormChanged() {
     : `YuE2 needs ${music.min_ram_gb} GB of unified memory`);
 }
 function musicFormParams() {
-  let instrumental = Boolean((document.getElementById('musicInstrumental') || {}).checked);
-  const lyricsVal = ((document.getElementById('musicLyrics') || {}).value || '').trim();
-  if (lyricsVal && instrumental) {
-    instrumental = false;
-    const instEl = document.getElementById('musicInstrumental');
-    if (instEl) instEl.checked = false;
-    if (typeof musicFormChanged === 'function') musicFormChanged();
-  }
+  const instrumental = document.getElementById('musicInstrumental').checked;
   return new URLSearchParams({
     mode: 'music', engine: 'music',
     // WHICH TASK WAS CHOSEN, in words the server can check (M6-07): a cover
@@ -790,9 +783,9 @@ async function audioStudioUploadAudio(file) {
     if (sceneEl) sceneEl.checked = false;
     audioStudioRenderSlots();
     audioStudioDurationFromFile();
-    if (status) status.textContent = '';
+    audioStudioSay('');
   } catch (e) {
-    if (status) status.textContent = T('characters.audio_upload_failed', 'Audio upload failed: ') + (e.message || 'unknown');
+    audioStudioSay(T('characters.audio_upload_failed', 'Audio upload failed: ') + (e.message || 'unknown'), 'danger');
   }
 }
 
@@ -880,7 +873,7 @@ function audioStudioMouthCheck(path) {
       if (current !== path) return;
       if (!res.ok || !res.measured) { warn.style.display = 'none'; warn.innerHTML = ''; return; }
       if (res.open) {
-        warn.style.color = 'var(--warn,#c98a2b)';
+        warn.style.color = 'var(--warning)';
         warn.innerHTML = T('characters.this_picture_s_mouth_looks', 'This picture’s mouth looks open — lip-sync tends to ')
           + T('characters.freeze_on_an_open_mouth', 'freeze on an open-mouth start frame. A closed-mouth, face-forward ')
           + T('characters.picture_works_better', 'picture works better.');
@@ -1076,6 +1069,16 @@ function audioStudioDurationChanged(val) {
         + T('characters.the_end_of_this_file', 'the end of this file (') + fileLen.toFixed(1) + T('characters.s_long_this_would', ' s long) — this would ')
         + T('characters.render_a_fully_silent_clip', 'render a fully silent clip. Pick a start under ') + fileLen.toFixed(1) + ' s.';
       return;
+    }
+    if (typeof a2vEngineActive === 'function' && a2vEngineActive() === 'h3') {
+      const avail = fileLen - startSec;
+      if (avail > 30.25 && sec >= 30) {
+        warn.style.display = '';
+        warn.textContent = T('characters.h3_a2v_trim_warn',
+          'Hailuo H3 Lip-sync renders up to 30 s per clip ({avail} s left from {start} s). Move Start at later, switch to LTX for longer audio, or confirm trimming to 30 s when you press Generate.',
+          { avail: avail.toFixed(1), start: startSec.toFixed(1) });
+        return;
+      }
     }
   }
   // A MEMORY LIMIT COMES FIRST. On a Compact-tier Mac the panel refuses an
@@ -1596,21 +1599,48 @@ async function _a2vSplitChain(capSec, totalDur, fromSec, n) {
   }
 }
 
+// ZB8XPWA6 (29 Nov 2026): "press Generate, it flashes, back to the Generate
+// button, no task starts". Every early return used to write ONE grey line in
+// #audioStudioStatus, which sits ~430 px above the button: on a laptop it is
+// off-screen while the button is on it, so a refused submit looked like a
+// click that did nothing. Now every refusal says so in three places: the
+// status line, a line right beside the Generate button, and a toast.
+function audioStudioSay(msg, kind) {
+  const status = document.getElementById('audioStudioStatus');
+  if (status) status.textContent = msg || '';
+  const near = document.getElementById('audioStudioFooterMsg');
+  if (near) {
+    near.textContent = msg || '';
+    near.hidden = !msg;
+    near.classList.toggle('is-error', kind === 'danger');
+  }
+  if (msg && kind && typeof phosToast === 'function') {
+    phosToast(msg, { kind, duration: kind === 'danger' ? 7000 : 4000 });
+  }
+}
+// An EMPTY prompt box is not refused any more: the box's grey placeholder
+// reads like a written prompt (in every language), so an empty box is the
+// common case, not a mistake. The server gives an empty Lip-sync prompt a
+// standard singing performance (A2V_DEFAULT_PROMPT in mlx_ltx_panel.py - a
+// model prompt, so it stays English there) and the status line says so.
+
 async function audioStudioGenerate(opts) {
   opts = opts || {};
   const draft = !!opts.draft;
-  if (AUDIO_STUDIO.busy) return;
+  if (AUDIO_STUDIO.busy) {
+    audioStudioSay(T('characters.a2v_still_sending', 'Still sending the last one — wait a moment, then check Now.'), 'info');
+    return;
+  }
   const status = document.getElementById('audioStudioStatus');
   const btn = document.getElementById(draft ? 'audioStudioDraftBtn' : 'audioStudioGenBtn');
-  const prompt = (document.getElementById('audioStudioPrompt').value || '').trim();
+  const promptEl = document.getElementById('audioStudioPrompt');
+  let prompt = (promptEl.value || '').trim();
   if (!AUDIO_STUDIO.audioPath) {
-    if (status) status.textContent = T('characters.audio_file_is_required', 'Audio file is required.');
+    audioStudioSay(T('characters.a2v_needs_audio', 'Add the audio first: drop a WAV, MP3, M4A or FLAC (or a video with sound) into the Audio box above.'), 'danger');
     return;
   }
-  if (!prompt) {
-    if (status) status.textContent = T('characters.prompt_is_required', 'Prompt is required.');
-    return;
-  }
+  const usedDefaultPrompt = !prompt;
+  audioStudioSay('');
   // Width / height from free-form inputs; snap to 32 px multiple
   // (LTX latent grid requirement).
   const w = Math.max(32, Math.round(parseInt(document.getElementById('audioStudioWidth').value || '1024', 10) / 32) * 32);
@@ -1642,9 +1672,26 @@ async function audioStudioGenerate(opts) {
   // refuse it the same way the missing-audio / missing-prompt checks do,
   // rather than spend 10-25 minutes finding out.
   if (AUDIO_STUDIO.audioDuration != null && audioStart >= AUDIO_STUDIO.audioDuration) {
-    if (status) status.textContent = T('characters.start_at', 'Start at (') + audioStart.toFixed(1)
-      + T('characters.s_is_past_the_end', ' s) is past the end of this file (') + AUDIO_STUDIO.audioDuration.toFixed(1) + ' s).';
+    audioStudioSay(T('characters.start_at', 'Start at (') + audioStart.toFixed(1)
+      + T('characters.s_is_past_the_end', ' s) is past the end of this file (') + AUDIO_STUDIO.audioDuration.toFixed(1) + ' s).', 'danger');
     return;
+  }
+  const _onH3Pre = typeof a2vEngineActive === 'function' && a2vEngineActive() === 'h3';
+  let _h3TrimConfirmed = false;
+  if (_onH3Pre && !draft && AUDIO_STUDIO.audioDuration != null) {
+    const _avail = AUDIO_STUDIO.audioDuration - audioStart;
+    if ((dur > 30 && _avail > 30.0) || (dur >= 30 && _avail > 30.25)) {
+      const ok = window.confirm(
+        T('characters.h3_a2v_trim_confirm',
+          'Hailuo H3 Lip-sync renders up to 30 s per clip. This audio has {avail} s left from {start} s and would be trimmed to 30 s.\n\nTrim to 30 s and generate? Press Cancel to keep your selection, move Start at, or switch to LTX.',
+          { avail: _avail.toFixed(1), start: audioStart.toFixed(1) })
+      );
+      if (!ok) {
+        audioStudioSay(T('characters.h3_a2v_trim_cancelled', 'Not queued — your audio selection is unchanged.'), 'info');
+        return;
+      }
+      _h3TrimConfirmed = true;
+    }
   }
 
   // "Listen to the voice only" on a Mac without the separator. 4.17.4: while
@@ -1656,7 +1703,7 @@ async function audioStudioGenerate(opts) {
   const _sepInst = (_sepWaits && ((A2V_SEPARATOR.last || {}).install)) || {};
   if (_sepWaits && !_sepInst.active && _sepInst.state === 'failed') {
     audioStudioRenderSeparator();
-    if (status) status.textContent = T('characters.vocal_separation_did_not_install', 'Vocal separation did not install - press Try again just above, or untick \u201cListen to the voice only\u201d.');
+    audioStudioSay(T('characters.vocal_separation_did_not_install', 'Vocal separation did not install - press Try again just above, or untick \u201cListen to the voice only\u201d.'), 'danger');
     return;
   }
 
@@ -1680,6 +1727,7 @@ async function audioStudioGenerate(opts) {
       fd.set('engine', 'h3');
       fd.set('h3_quality', A2V_H3_QUALITY);
       fd.set('h3_length', '5s');
+      if (_h3TrimConfirmed) fd.set('h3_audio_trim_confirmed', '1');
     }
     if (a2vImagePath) {
       fd.set('image', a2vImagePath);
@@ -1713,20 +1761,35 @@ async function audioStudioGenerate(opts) {
       fd.set('loras', JSON.stringify(slim));
     }
     fd.set('preset_label', (draft ? 'Draft' : (prompt.slice(0, 40) || 'Lip-sync')));
-    const r = await fetch('/queue/add', { method: 'POST', body: fd });
+    let r = await fetch('/queue/add', { method: 'POST', body: fd });
     if (!r.ok) {
-      const txt = await r.text();
-      if (r.status === 400 && txt.indexOf('vocal_separator_missing') >= 0) {
-        A2V_SEPARATOR.ready = false;
-        audioStudioRefreshSeparator();
+      let txt = await r.text();
+      if (r.status === 400 && _onH3 && txt.indexOf('h3_audio_trim_required') >= 0) {
+        const errMsg = audioStudioSubmitError(r.status, txt);
+        if (window.confirm(errMsg + '\n\n' + T('characters.h3_a2v_trim_confirm_retry', 'Trim to 30 s and generate anyway?'))) {
+          fd.set('h3_audio_trim_confirmed', '1');
+          r = await fetch('/queue/add', { method: 'POST', body: fd });
+          if (!r.ok) txt = await r.text();
+        } else {
+          audioStudioSay(T('characters.h3_a2v_trim_cancelled', 'Not queued — your audio selection is unchanged.'), 'info');
+          return;
+        }
       }
-      throw new Error(audioStudioSubmitError(r.status, txt));
+      if (!r.ok) {
+        if (r.status === 400 && txt.indexOf('vocal_separator_missing') >= 0) {
+          A2V_SEPARATOR.ready = false;
+          audioStudioRefreshSeparator();
+        }
+        throw new Error(audioStudioSubmitError(r.status, txt));
+      }
     }
     if (status) {
+      audioStudioSay('');
       status.textContent = (draft
         ? T('characters.draft_queued_3s_same_seed', 'Draft queued (~3s, same seed) — check the mouth, then Generate the full clip.')
         : T('characters.submitted_watch_now_recent', 'Submitted. Watch Now / Recent.'))
-        + (_sepWaits ? T('characters.it_starts_when_vocal_separation', ' It starts when vocal separation finishes installing.') : '');
+        + (_sepWaits ? T('characters.it_starts_when_vocal_separation', ' It starts when vocal separation finishes installing.') : '')
+        + (usedDefaultPrompt ? ' ' + T('characters.a2v_used_default_prompt', 'The prompt box was empty, so a standard singing performance was used \u2014 edit it and Generate again to direct it.') : '');
     }
     if (_sepWaits) audioStudioRefreshSeparator();
     if (typeof phosToast === 'function') {
@@ -1740,11 +1803,7 @@ async function audioStudioGenerate(opts) {
       setTimeout(() => nowTab.classList.remove('flash'), 1200);
     }
   } catch (e) {
-    if (status) status.textContent = T('characters.submit_failed', 'Submit failed: ') + (e.message || 'unknown');
-    if (typeof phosToast === 'function') {
-      phosToast(T('characters.a2v_submit_failed', 'A2V submit failed: ') + (e.message || 'unknown'),
-                { kind: 'danger', duration: 5000 });
-    }
+    audioStudioSay(T('characters.a2v_not_started', 'Not started: ') + (e.message || 'unknown'), 'danger');
   } finally {
     AUDIO_STUDIO.busy = false;
     if (btn) btn.disabled = false;
@@ -1886,6 +1945,9 @@ function trainUpdatePresetNote() {
   if (!el) return;
   const profile = TRAIN.trainProfile || {};
   const compact = !!profile.compact;
+  // Feedback 3 folded this note behind a "?"; on a compact-profile Mac it is a warning the user must
+  // see before a long run, so it stays open there.
+  if (compact) el.hidden = false;
   if (TRAIN.trainType === 'style') {
     el.textContent = compact
       ? T('characters.this_mac_trains_on_the', 'This Mac trains on the compact profile (rank 4–8, 384–448px, capped steps), so a style adapter here will be a light touch. No style preset has been graded.')
@@ -2437,6 +2499,11 @@ async function charactersGenerate() {
       body: fd.toString(),
     });
     const j = await r.json();
+    if ((!r.ok || !j.ok) && j && j.code === 'pack_missing' && j.what === 'base_models'
+        && typeof _videoModelOfferDownloadModal === 'function'
+        && _videoModelOfferDownloadModal(j.error, { downloading: !!j.downloading })) {
+      return;
+    }
     if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
     if (toast) {
       toast.hidden = false;
@@ -2907,7 +2974,9 @@ async function trainInstallAll(keys) {
   const btn = document.getElementById('trainInstallAllBtn');
   for (const key of keys) {
     if (btn) { btn.disabled = true; btn.textContent = T('characters.downloading_2', 'Downloading…'); }
-    await trainInstallAndWait(key);
+    // A download that stopped keeps its reason on the card: do not start the
+    // next one over it or redraw the card.
+    if (await trainInstallAndWait(key) === false) return;
   }
   trainCheckPreflight();
 }
@@ -2928,7 +2997,7 @@ async function trainInstall(key, onDone) {
   // all"): called once this KEY is ready, or once, on failure, so a
   // multi-item sequence never hangs waiting for a download that never
   // started. Optional — the plain single-button Download path ignores it.
-  const finish = () => { if (typeof onDone === 'function') onDone(); };
+  const finish = (ok) => { if (typeof onDone === 'function') onDone(ok); };
   try {
     const r = await fetch('/train/install', {
       method: 'POST',
@@ -2945,6 +3014,11 @@ async function trainInstall(key, onDone) {
     // self-hides when the file lands. Watches THIS key specifically (not
     // "everything missing is now ready") so a sequential multi-download
     // resolves after each step instead of only after the last one.
+    // Also watch the download itself (ticket ZV43XMXP): when it stops without
+    // the file, say why on the card with a way to try again, instead of
+    // waiting forever with nothing on screen.
+    trainInstallNote(key, T('characters.train_download_started', 'Downloading… it continues if you leave this page.'), false);
+    let seenActive = false;
     const watch = setInterval(async () => {
       try {
         const r2 = await fetch('/train/preflight');
@@ -2954,12 +3028,45 @@ async function trainInstall(key, onDone) {
           clearInterval(watch);
           trainCheckPreflight();
           finish();
+          return;
+        }
+        const s2 = await (await fetch('/status')).json();
+        const dl = (s2 && s2.download) || {};
+        if (dl.active) {
+          seenActive = true;
+          const pct = Number.isFinite(Number(dl.pct)) ? ` ${Math.round(Number(dl.pct))}%` : '';
+          trainInstallNote(key, T('characters.train_downloading_pct', 'Downloading…{pct} It continues if you leave this page.', {pct}), false);
+        } else if (dl.error || seenActive) {
+          clearInterval(watch);
+          trainInstallNote(key, (dl.error || T('characters.train_download_stopped', 'The download stopped before it finished.'))
+            + ' ' + T('characters.train_download_retry', 'Press the button to try again.'), true);
+          finish(false);
         }
       } catch (e) { /* ignore */ }
-    }, 5000);
+    }, 3000);
   } catch (e) {
     alert(T('characters.download_request_failed', 'Download request failed: ') + e.message);
     finish();
+  }
+}
+
+// One plain line under the Train downloads: progress, or why one stopped.
+function trainInstallNote(key, text, failed) {
+  const box = document.getElementById('trainPreflight');
+  if (!box) return;
+  let note = box.querySelector('.train-preflight-note');
+  if (!note) {
+    note = document.createElement('div');
+    note.className = 'train-preflight-note hint';
+    note.setAttribute('role', 'status');
+    const actions = box.querySelector('.train-preflight-actions');
+    if (actions) actions.after(note); else box.append(note);
+  }
+  note.textContent = text;
+  note.style.color = failed ? 'var(--danger)' : '';
+  if (failed) {
+    const all = document.getElementById('trainInstallAllBtn');
+    if (all) { all.disabled = false; all.textContent = T('characters.train_try_again', 'Try the download again'); }
   }
 }
 
@@ -4681,24 +4788,39 @@ function applyExtendPillPrices() {
 function updatePromptPlaceholder() {
   const prompt = document.getElementById('prompt');
   if (!prompt) return;
-  const base = T('characters.describe_the_scene_action_and', 'Describe the scene, action and camera. Include dialogue and sound cues — they are generated with the video.');
-  const keyframeTwo = T('characters.describe_the_full_first_to', 'Describe the full first-to-last transition in one prompt. Include motion, camera, mood, and audio cues; the start/end images anchor the visual endpoints.');
-  const keyframeMulti = T('characters.one_prompt_controls_the_whole', 'One prompt controls the whole {_kfMode}-keyframe shot; the Beat at(s) controls define segment timing. Write one continuous action with the beats described in order, plus audio cues.', {_kfMode: window._kfMode});
-  if (currentMode === 'keyframe') {
-    prompt.placeholder = window._kfMode >= 3 ? keyframeMulti : keyframeTwo;
+  // Feedback 4 (owner, 22 Nov 2026): a short placeholder; the full advice for this mode sits behind
+  // the Prompt "?" (#promptHelp), always ending with how spoken lines go in.
+  const h3 = document.body.dataset.engine === 'h3';
+  const lines = T('characters.prompt_lines_help', 'Spoken lines go on their own line, with who says it first, like Bizarro: Did you hear that?');
+  let short = T('characters.ph_shot', 'Describe the shot: action, camera, sound');
+  let help = h3
+    ? T('characters.help_shot_h3', 'Write the scene, the camera and the sound. The sound is made with the video.')
+    : T('characters.help_shot_ltx', 'Write the scene, the action and the camera, plus any sound. The sound is made with the video.');
+  if (currentMode === 'keyframe' && window._kfMode >= 3) {
+    short = T('characters.ph_keyframes', 'One action, beat by beat, in order');
+    help = T('characters.one_prompt_controls_the_whole', 'One prompt controls the whole {_kfMode}-keyframe shot; the Beat at(s) controls define segment timing. Write one continuous action with the beats described in order, plus audio cues.', {_kfMode: window._kfMode});
+  } else if (currentMode === 'keyframe') {
+    short = T('characters.ph_start_end', 'What happens from the first picture to the last');
+    help = T('characters.describe_the_full_first_to', 'Describe the full first-to-last transition in one prompt. Include motion, camera, mood, and audio cues; the start/end images anchor the visual endpoints.');
   } else if (currentMode === 'i2v') {
-    prompt.placeholder = T('characters.describe_how_the_reference_image', 'Describe how the reference image should move. Include dialogue and sound cues — they are generated with the video.');
+    short = T('characters.ph_image', 'How the picture moves, plus sound');
+    help = T('characters.describe_how_the_reference_image', 'Describe how the reference image should move. Include dialogue and sound cues — they are generated with the video.');
   } else if (currentMode === 'ingredients') {
-    prompt.placeholder = T('characters.describe_what_s_in_the', "Describe WHAT'S in the reference sheet — each character, prop, and the location. e.g. a friendly cartoon hedgehog with rounded chestnut fur; a green coiled garden hose; the bright interior of a 'Greenfield' garden store. (The Action field above describes the shot itself.)");
+    short = T('characters.ph_ingredients', "What's in the sheet: who, what, where");
+    help = T('characters.describe_what_s_in_the', "Describe WHAT'S in the reference sheet — each character, prop, and the location. e.g. a friendly cartoon hedgehog with rounded chestnut fur; a green coiled garden hose; the bright interior of a 'Greenfield' garden store. (The Action field above describes the shot itself.)");
   } else if (currentMode === 'v2a') {
-    prompt.placeholder = T('characters.describe_the_sound_this_clip', 'Describe the sound this clip should have — e.g. a busy kitchen, a pan sizzling, a knife on a board, two people murmuring off-screen. The picture stays exactly as it is.');
-  } else if (currentMode === 'extend' && document.body.dataset.engine === 'h3') {
-    prompt.placeholder = T('characters.what_happens_next_the_action', 'What happens next — the action, the camera, and the sound. Hailuo H3 carries on from the last 17 frames and their sound.');
+    short = T('characters.ph_sound', 'The sound this clip should have');
+    help = T('characters.describe_the_sound_this_clip', 'Describe the sound this clip should have — e.g. a busy kitchen, a pan sizzling, a knife on a board, two people murmuring off-screen. The picture stays exactly as it is.');
+  } else if (currentMode === 'extend' && h3) {
+    short = T('characters.ph_next', 'What happens next');
+    help = T('characters.what_happens_next_the_action', 'What happens next — the action, the camera, and the sound. Hailuo H3 carries on from the last 17 frames and their sound.');
   } else if (currentMode === 'control') {
-    prompt.placeholder = T('characters.describe_the_new_subject_scene', "Describe the NEW subject/scene to paint onto the control clip's motion and structure — plus sound cues. e.g. a red origami crane unfolding on a black table · soft paper rustle. The control video drives the composition; this prompt swaps what's in it.");
-  } else {
-    prompt.placeholder = base;
+    short = T('characters.ph_control', 'The new subject to paint onto the motion');
+    help = T('characters.describe_the_new_subject_scene', "Describe the NEW subject/scene to paint onto the control clip's motion and structure — plus sound cues. e.g. a red origami crane unfolding on a black table · soft paper rustle. The control video drives the composition; this prompt swaps what's in it.");
   }
+  prompt.placeholder = short;
+  const pop = document.getElementById('promptHelp');
+  if (pop) pop.textContent = currentMode === 'v2a' ? help : help + ' ' + lines;
 }
 
 // Mode chip click — keyframe has two visible chips backed by one backend
@@ -4709,6 +4831,8 @@ document.querySelectorAll('#modeGroup .pill-btn').forEach(b => b.onclick = () =>
   // audio-driven form, which submits through its own path
   // (audioStudioGenerate). Keep it out of setMode()'s dispatch entirely.
   if (b.dataset.lipsync) { openLipSyncEntry(); return; }
+  // Re-voice is Pro: Free sees what Pro adds, the same as every Pro spot.
+  if (b.dataset.mode === 'revoice') { revoiceOpen(); return; }
   setMode(b.dataset.mode);
   if (b.dataset.mode === 'keyframe') {
     const def = b.dataset.kfDefault || '2';
@@ -4869,3 +4993,642 @@ Object.assign(globalThis, {
   // Try again buttons resolve through the global scope.
   audioStudioRenderSeparator, audioStudioInstallSeparator, audioStudioRefreshSeparator,
 });
+
+// Voices belongs with Characters: one saved sample can follow several actors.
+let voicesData = { voices: [], assignments: {} };
+let voicesRecorder = null;
+let voicesRecorded = null;
+let voicesRecordTimer = null;
+let voicesRecordingURL = '';
+let voicesInvoker = null;
+let voicesPoll = null;
+let voicesListSignature = '';
+
+// The label a voice wears in every picker: its name once, plus the characters that use it when their
+// names differ ("rogan · Joe"). One voice = one entry (the server folds a character's voice into the
+// library voice it uses).
+function voicesLabel(v) {
+  const others = (v.characters || []).filter(n => String(n).trim().toLowerCase() !== String(v.name).trim().toLowerCase());
+  return others.length ? `${v.name} · ${others.join(', ')}` : v.name;
+}
+// Every voice a picker can offer, deduplicated: library voices first, then characters' own trained
+// voices. ready=false for a library voice still being cleaned or trained.
+function voicesPickList() {
+  const library = (voicesData.voices || []).map(v => ({id: v.id, ready: v.training === 'ready',
+    label: v.training === 'ready' ? voicesLabel(v) : `${voicesLabel(v)} · ${T('voices.still_training', 'still training')}`}));
+  const characters = (voicesData.character_voices || []).map(v => ({id: v.id, ready: true, label: voicesLabel(v)}));
+  return [...library, ...characters];
+}
+function voicesOptions(selected = 'inherit', inherit = true) {
+  const options = inherit ? `<option value="inherit">${T('voices.dynamic_from_character', 'From the character')}</option>` : '';
+  const list = inherit ? voicesPickList() : (voicesData.voices || []).map(v => ({id: v.id, label: voicesLabel(v), ready: true}));
+  return options + `<option value="${inherit ? 'default' : ''}"${selected === '' || selected === 'default' ? ' selected' : ''}>${inherit ? T('voices.model_voice', 'The model’s own voice') : T('voices.none', 'No saved voice')}</option>` + list.map(v =>
+    `<option value="${charactersEscapeAttr(v.id)}"${v.id === selected ? ' selected' : ''}>${charactersEscapeHtml(v.label)}</option>`).join('');
+}
+
+// Where a saved voice is right now, in creator words, plus its progress and its way out of a failure.
+function voicesState(v) {
+  const p = v.progress || {};
+  if (v.busy && v.waiting) return {cls: 'wait', text: T('voices.state_waiting', 'Waiting its turn in the queue')};
+  if (v.busy === 'voice_train' || (v.busy && v.training === 'training')) {
+    const total = Number(p.total) || 0, step = Number(p.step) || 0;
+    const left = Number(p.eta_s) > 0 ? ' · ' + T('voices.min_left', 'about {n} min left', {n: Math.max(1, Math.round(p.eta_s / 60))}) : '';
+    return {cls: 'busy', text: total ? T('voices.state_training_steps', 'Training · step {step} of {total}', {step, total}) + left
+      : T('voices.state_training', 'Training…'), step, total};
+  }
+  if (v.busy) return {cls: 'busy', text: T('voices.state_cleaning', 'Cleaning the clip…')};
+  if (v.training === 'ready') return {cls: 'ready', text: T('voices.trained', 'Ready')};
+  if (v.error || v.training === 'failed' || v.cleaning === 'failed') return {cls: 'failed', text: T('voices.state_failed', 'Did not finish'), retry: true};
+  return {cls: 'idle', text: T('voices.state_untrained', 'Not trained yet'), retry: true};
+}
+
+async function voicesRefresh() {
+  const response = await fetch('/voices');
+  if (!response.ok) throw new Error(T('voices.load_failed', 'Could not load voices'));
+  voicesData = await response.json();
+  for (const id of ['renderVoice', 'osVoice']) {
+    const picker = document.getElementById(id);
+    if (picker) { const selected = picker.value; picker.innerHTML = voicesOptions(selected); picker.value = selected || 'inherit'; }
+  }
+  if (typeof voicesSyncRenderField === 'function') voicesSyncRenderField();
+  const list = document.getElementById('voicesList');
+  const signature = JSON.stringify([voicesData.voices, voicesData.character_voices]);
+  if (!list || signature === voicesListSignature) return;
+  voicesListSignature = signature;
+  list.innerHTML = voicesData.voices.length ? voicesData.voices.map(v => {
+    const st = voicesState(v);
+    const id = charactersEscapeAttr(v.id);
+    const used = (v.characters || []).length
+      ? ' · ' + T('voices.used_by', 'Used by {names}', {names: v.characters.map(charactersEscapeHtml).join(', ')}) : '';
+    return `<div class="voice-card voice-${st.cls}">
+    <div class="voice-card-head"><strong>${charactersEscapeHtml(v.name)}</strong>
+      <span class="voice-state voice-state-${st.cls}">${charactersEscapeHtml(st.text)}</span></div>
+    <div class="voice-card-meta">${T('voices.sample_seconds', '{n} s sample', {n: Math.round(v.seconds)})}${used}</div>
+    ${voicesSpeakerRow(v)}
+    ${st.total ? `<progress value="${st.step}" max="${st.total}"></progress>` : st.cls === 'busy' ? '<progress></progress>' : ''}
+    ${st.cls === 'failed' && v.error ? `<p class="voice-error">${charactersEscapeHtml(v.error)}</p>` : ''}
+    <div class="voice-card-actions">
+      <audio controls preload="none" src="/voices/${encodeURIComponent(v.id)}/sample"></audio>
+      ${st.retry ? `<button type="button" class="ghost-btn small" onclick="voicesTrain('${id}')">${st.cls === 'failed' ? T('voices.try_again', 'Try again') : T('voices.train', 'Train this voice')}</button>` : ''}
+      ${v.busy ? '' : `<button type="button" class="ghost-btn small voice-remove" onclick="voicesRemove('${id}', this)">${T('voices.remove', 'Remove')}</button>`}
+    </div>
+  </div>`;
+  }).join('') : `<p class="voices-empty">${T('voices.empty_library_dl', 'No saved voices yet. Add one below: 10 to 60 seconds of someone talking is enough. Phosphene cleans it and learns the voice on its own. The first voice also downloads about 29 GB of model files.')}</p>`;
+  const fromChars = document.getElementById('voicesFromCharacters');
+  if (fromChars) {
+    const names = (voicesData.character_voices || []).map(v => v.name);
+    fromChars.hidden = !names.length;
+    fromChars.textContent = names.length ? T('voices.from_characters', 'Also ready, from your trained characters: {names}.', {names: names.join(', ')}) : '';
+  }
+}
+
+function voicesInit() {
+  voicesRefresh().catch(() => {});
+  const modal = document.getElementById('voicesModal');
+  modal?.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.stopPropagation(); voicesClose(); }
+    if (e.key !== 'Tab') return;
+    const items = Array.from(modal.querySelectorAll('button:not(:disabled), input, audio[controls]')).filter(el => el.getClientRects().length);
+    const first = items[0], last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+  });
+  modal?.addEventListener('play', e => {
+    for (const audio of modal.querySelectorAll('audio')) if (audio !== e.target) audio.pause();
+  }, true);
+  // Both drop areas light up while a file is dragged over them.
+  for (const id of ['voiceDrop', 'revoiceDrop']) {
+    const zone = document.getElementById(id);
+    zone?.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('is-over'); });
+    zone?.addEventListener('dragleave', () => zone.classList.remove('is-over'));
+    zone?.addEventListener('drop', () => zone.classList.remove('is-over'));
+  }
+  document.getElementById('revoiceDrop')?.addEventListener('drop', e => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.[0];
+    if (file) revoiceUpload(file);
+  });
+  const drop = document.getElementById('voiceDrop');
+  drop?.addEventListener('drop', e => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    voicesRecorded = file;
+    voicesShowFile(file.name);
+  });
+  document.getElementById('voiceFile')?.addEventListener('change', e => {
+    voicesRecorded = null;
+    voicesShowFile(e.target.files[0]?.name || '');
+  });
+}
+// The drop area names the file it holds, so it is clear something was picked.
+function voicesShowFile(name) {
+  const main = document.getElementById('voiceDropMain');
+  const drop = document.getElementById('voiceDrop');
+  if (!main || !drop) return;
+  drop.classList.toggle('has-file', !!name);
+  main.textContent = name ? T('voices.file_chosen', 'Chosen: {name}', {name}) : T('voices.dynamic_drop_main', 'Drop an audio or video file here, or click to choose one');
+  const nameInput = document.getElementById('voiceName');
+  if (name && nameInput && !nameInput.value.trim()) nameInput.value = name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 100);
+}
+
+async function voicesOpen() {
+  voicesInvoker = document.activeElement;
+  document.getElementById('voicesModal').hidden = false;
+  clearInterval(voicesPoll);
+  voicesPoll = setInterval(() => voicesRefresh().catch(() => {}), 5000);
+  voicesListSignature = '';
+  try { await voicesRefresh(); } catch (e) { document.getElementById('voiceMessage').textContent = e.message; }
+  document.getElementById('voiceName').focus();
+}
+
+function voicesClose() {
+  clearInterval(voicesPoll);
+  if (voicesRecorder?.state === 'recording') voicesRecorder.stop();
+  document.querySelectorAll('#voicesModal audio').forEach(audio => audio.pause());
+  document.getElementById('voicesModal').hidden = true;
+  voicesInvoker?.focus();
+}
+
+async function voicesRecord() {
+  if (voicesRecorder?.state === 'recording') { voicesRecorder.stop(); return; }
+  const message = document.getElementById('voiceMessage');
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    if (document.getElementById('voicesModal').hidden) { stream.getTracks().forEach(track => track.stop()); return; }
+    const recorder = new window.MediaRecorder(stream);
+    voicesRecorder = recorder;
+    const chunks = [];
+    recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => {
+      clearTimeout(voicesRecordTimer);
+      stream.getTracks().forEach(track => track.stop());
+      voicesRecorded = new File(chunks, 'recording.webm', {type: recorder.mimeType});
+      if (voicesRecordingURL) URL.revokeObjectURL(voicesRecordingURL);
+      voicesRecordingURL = URL.createObjectURL(voicesRecorded);
+      const preview = document.getElementById('voiceRecording');
+      preview.src = voicesRecordingURL; preview.hidden = false;
+      document.getElementById('voiceRecord').textContent = T('voices.dynamic_record_mic', 'Record with the microphone');
+      voicesShowFile('');
+      message.textContent = T('voices.recorded', 'Recording ready. Play it, then save your voice.');
+    };
+    recorder.start();
+    voicesRecordTimer = setTimeout(() => recorder.state === 'recording' && recorder.stop(), 60000);
+    document.getElementById('voiceRecord').textContent = T('voices.stop', 'Stop recording');
+    message.textContent = T('voices.recording', 'Recording… Speak for 10–60 seconds.');
+  } catch (e) { stream?.getTracks().forEach(track => track.stop()); message.textContent = e.message; }
+}
+
+async function voicesUpload() {
+  const message = document.getElementById('voiceMessage');
+  const form = document.getElementById('voiceAddForm');
+  const file = voicesRecorded || document.getElementById('voiceFile').files[0];
+  if (!file) { message.textContent = T('voices.choose', 'Choose or record a clip first.'); return; }
+  if (!document.getElementById('voiceName').value.trim()) { message.textContent = T('voices.name_first', 'Give the voice a name first.'); document.getElementById('voiceName').focus(); return; }
+  const data = new FormData(); data.append('name', document.getElementById('voiceName').value); data.append('file', file);
+  const button = form.querySelector('[type=submit]'); button.disabled = true;
+  message.textContent = T('voices.saving', 'Saving voice…');
+  try {
+    const response = await fetch('/voices/upload', {method: 'POST', body: data});
+    const result = await response.json(); if (!response.ok) throw new Error(result.error);
+    voicesRecorded = null; form.reset(); voicesShowFile(''); document.getElementById('voiceRecording').hidden = true;
+    await voicesRefresh(); message.textContent = T('voices.saved_learning_any', 'Saved. Phosphene is learning this voice now, in the queue. It takes several minutes; you can close this window.');
+  } catch (e) { message.textContent = e.message; }
+  finally { button.disabled = false; }
+}
+
+function voicesCharacterField(characterId) {
+  const selected = voicesData.assignments[characterId] || '';
+  return `<label class="cm-voice-field">${T('voices.dynamic_voice', 'Voice')}<select data-voice-character="${charactersEscapeAttr(characterId)}" onchange="voicesAssign(this)">${voicesOptions(selected, false)}</select></label>`;
+}
+
+async function voicesAssign(select) {
+  select.disabled = true;
+  try {
+    const response = await fetch('/voices/assign', {method: 'POST', body: new URLSearchParams({character_id: select.dataset.voiceCharacter, voice_id: select.value})});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error);
+    voicesData.assignments[select.dataset.voiceCharacter] = select.value;
+  } catch (e) { select.value = voicesData.assignments[select.dataset.voiceCharacter] || ''; alert(e.message); }
+  finally { select.disabled = false; }
+}
+
+async function voicesRemove(id, button) {
+  const v = (voicesData.voices || []).find(x => x.id === id);
+  if (!v || !confirm(T('voices.remove_confirm', 'Remove the voice “{name}”? Characters using it go back to no saved voice.', {name: v.name}))) return;
+  button.disabled = true;
+  const message = document.getElementById('voiceMessage');
+  try {
+    const response = await fetch('/voices/delete', {method: 'POST', body: new URLSearchParams({voice_id: id})});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error);
+    message.textContent = T('voices.removed', 'Removed “{name}”.', {name: v.name});
+    await voicesRefresh();
+  } catch (e) { message.textContent = e.message; button.disabled = false; }
+}
+
+Object.assign(globalThis, {voicesInit, voicesOpen, voicesClose, voicesRecord, voicesUpload, voicesRefresh, voicesCharacterField, voicesAssign, voicesPickList, voicesRemove});
+
+async function voicesTrain(id) {
+  const message = document.getElementById('voiceMessage');
+  try {
+    const response = await fetch('/voices/train', {method: 'POST', body: new URLSearchParams({voice_id: id})});
+    const data = await response.json();
+    message.textContent = response.ok ? T('voices.queued', 'Training added to the queue.') : data.error;
+    if (response.ok) await voicesRefresh();
+  } catch (e) { message.textContent = e.message; }
+}
+Object.assign(globalThis, {voicesTrain});
+
+// Who is speaking. Re-voice shows this person in every take of the voice: LTX makes the
+// voice from the person it draws, so a voice described as a man stays a man's voice.
+function voicesSpeakerRow(v) {
+  if (!v.speaker && !v.speaker_auto) return '';
+  const id = charactersEscapeAttr(v.id);
+  return `<div class="voice-speaker" data-voice-speaker="${id}">
+      <span class="voice-speaker-label">${T('voices.speaker_label', 'Who is speaking')}</span>
+      <span class="voice-speaker-text">${charactersEscapeHtml(v.speaker || v.speaker_auto)}</span>
+      <button type="button" class="ghost-btn small" onclick="voicesEditSpeaker('${id}')">${T('voices.speaker_edit', 'Change')}</button>
+    </div>`;
+}
+
+function voicesEditSpeaker(id) {
+  const v = (voicesData.voices || []).find(item => item.id === id);
+  const row = document.querySelector(`[data-voice-speaker="${CSS.escape(id)}"]`);
+  if (!v || !row) return;
+  row.classList.add('is-editing');
+  row.innerHTML = `<label class="voice-speaker-label" for="voiceSpeakerInput">${T('voices.speaker_label', 'Who is speaking')}</label>
+    <input id="voiceSpeakerInput" type="text" maxlength="120" value="${charactersEscapeAttr(v.speaker || v.speaker_auto || '')}"
+      placeholder="${charactersEscapeAttr(T('voices.speaker_example', 'a man in his fifties with a deep, slightly raspy voice'))}">
+    <p class="voice-speaker-hint">${T('voices.speaker_hint', 'Re-voice shows this person in every take, so the voice stays the one you describe.')}</p>
+    <div class="voice-card-actions">
+      <button type="button" class="ghost-btn small" onclick="voicesSaveSpeaker('${charactersEscapeAttr(id)}', false)">${T('voices.speaker_save', 'Save')}</button>
+      ${v.speaker ? `<button type="button" class="ghost-btn small" onclick="voicesSaveSpeaker('${charactersEscapeAttr(id)}', true)">${T('voices.speaker_auto', 'Use the description made from the sample')}</button>` : ''}
+    </div>`;
+  const input = row.querySelector('input');
+  input.focus(); input.select();
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); voicesSaveSpeaker(id, false); } });
+}
+
+async function voicesSaveSpeaker(id, automatic) {
+  const message = document.getElementById('voiceMessage');
+  const input = document.getElementById('voiceSpeakerInput');
+  try {
+    const response = await fetch('/voices/speaker', {method: 'POST',
+      body: new URLSearchParams({voice_id: id, speaker: automatic ? '' : (input?.value || '')})});
+    const data = await response.json();
+    if (!response.ok) { message.textContent = data.error; return; }
+    message.textContent = T('voices.speaker_saved', 'Saved. New Re-voice takes show this person.');
+    voicesListSignature = '';
+    await voicesRefresh();
+  } catch (e) { message.textContent = e.message; }
+}
+Object.assign(globalThis, {voicesEditSpeaker, voicesSaveSpeaker});
+
+function voicesJobLabel(mode) {
+  if (mode === 'voice_prepare') return T('voices.cleaning_job', 'Cleaning voice');
+  if (mode === 'voice_train') return T('voices.training_job', 'Training voice');
+  if (mode === 'revoice_detect') return T('voices.revoice_find_job', 'Re-voice · finding the lines');
+  if (mode === 'revoice') return T('voices.revoice_job', 'Re-voice');
+  return '';
+}
+Object.assign(globalThis, {voicesJobLabel});
+
+function voicesLookup(choice, charId) {
+  const c = String(choice || 'inherit').trim();
+  if (!c || c === 'default') return null;
+  let targetId = c;
+  if (c === 'inherit') {
+    const cid = String(charId || '').trim();
+    if (!cid) return null;
+    const assigned = (voicesData.assignments || {})[cid];
+    if (assigned) targetId = assigned;
+    else targetId = 'character:' + cid;
+  }
+  const lib = (voicesData.voices || []).find(v => v.id === targetId);
+  if (lib) {
+    return {
+      id: lib.id,
+      name: lib.name || lib.id,
+      ready: lib.training === 'ready',
+      hasSample: Number(lib.seconds || 0) > 0 && lib.cleaning !== 'failed',
+      isCharacterAdapter: false,
+    };
+  }
+  const cv = (voicesData.character_voices || []).find(v => v.id === targetId);
+  if (cv) {
+    return {
+      id: cv.id,
+      name: cv.name || cv.id,
+      ready: true,
+      hasSample: !!cv.has_sample,
+      isCharacterAdapter: true,
+    };
+  }
+  return null;
+}
+
+// The Voice picker of a new render (and One Shot) shows once there is something to pick, or when a
+// replayed render carries a voice choice.
+function voicesSyncRenderField() {
+  const any = voicesPickList().length > 0;
+  const pxChars = (typeof globalThis.picturesPickedChars === 'function') ? globalThis.picturesPickedChars() : [];
+  const manualIds = (typeof globalThis.selectedManualCharacterIds === 'function')
+    ? globalThis.selectedManualCharacterIds()
+    : (document.getElementById('characterIdInput')?.value ? [document.getElementById('characterIdInput').value] : []);
+  const allChars = Array.isArray(globalThis._manualCharacters) ? globalThis._manualCharacters : [];
+  const activeChars = pxChars.length
+    ? pxChars
+    : manualIds.map(id => allChars.find(c => c && c.id === id)).filter(Boolean);
+  const voicedChars = activeChars.filter(c => c && c.has_voice);
+  const flexOn = typeof globalThis.h3FlexPickedAny === 'function' && globalThis.h3FlexPickedAny();
+  const character = activeChars.length > 0
+    || (typeof currentMode !== 'undefined' && currentMode === 'character');
+  for (const [field, picker] of [['renderVoiceField', 'renderVoice'], ['osVoiceField', 'osVoice']]) {
+    const el = document.getElementById(field);
+    const select = document.getElementById(picker);
+    const value = select?.value || 'inherit';
+    if (el) el.hidden = !any && !(picker === 'renderVoice' && voicedChars.length) && value === 'inherit';
+    if (!select) continue;
+    const osChar = picker === 'osVoice' && typeof globalThis.osCharacterId === 'function' ? globalThis.osCharacterId() : '';
+    // Feedback 4: "From the character" only reads true once a character is actually picked.
+    const withCharacter = picker === 'osVoice' ? !!osChar : activeChars.length > 0;
+    // One Shot (feedback 4): with a character picked, its voice simply comes along; the row only
+    // shows when this shot uses another voice (set from the character's mark).
+    if (picker === 'osVoice' && el) el.hidden = !any || (!!osChar && value === 'inherit');
+    const inherit = select.querySelector('option[value="inherit"]');
+    const model = select.querySelector('option[value="default"]');
+    if (inherit) {
+      if (picker === 'renderVoice' && voicedChars.length === 1) {
+        inherit.textContent = T('voices.char_one_voice', '{name} (from character)', {name: voicedChars[0].name || voicedChars[0].id});
+      } else if (picker === 'renderVoice' && voicedChars.length > 1) {
+        inherit.textContent = T('voices.char_many_voices', '{names} (from characters)', {names: voicedChars.map(c => c.name || c.id).join(' & ')});
+      } else {
+        inherit.textContent = withCharacter ? T('voices.dynamic_from_character', 'From the character') : T('voices.model_voice_short', "The model's voice");
+      }
+    }
+    if (model) model.hidden = !withCharacter && value !== 'default';
+    if (picker === 'renderVoice') {
+      const voiceActive = value !== 'default' && (value !== 'inherit' || voicedChars.length > 0);
+      const methodRow = document.getElementById('renderVoiceMethodRow');
+      const hintEl = document.getElementById('renderVoiceHint');
+      if (methodRow) methodRow.hidden = !voiceActive || voicedChars.length > 1 || flexOn;
+      // Feedback 3: the how-to is a "?" next to the row, never a paragraph under it.
+      const hintDot = document.getElementById('renderVoiceHintDot');
+      const hintOff = !voiceActive || (document.body.classList.contains('px-on') && voicedChars.length > 0);
+      if (hintDot) hintDot.hidden = hintOff;
+      if (hintEl && hintOff) hintEl.hidden = true;
+      // Voices belong to characters (owner, 22 Nov 2026, feedback 4): with a character picked there is
+      // no voice picker here. Each chip carries its voice (voiceMarkHtml); the field only shows a
+      // one-line "this shot speaks in X" when a chip's menu (or a replayed job) set another voice.
+      if (el) {
+        const withChars = activeChars.length > 0;
+        el.classList.toggle('is-auto', withChars);
+        const line = document.getElementById('renderVoiceShotLine');
+        const shotVoice = withChars && value !== 'inherit';
+        if (line) {
+          line.hidden = !shotVoice;
+          const txt = document.getElementById('renderVoiceShotText');
+          if (txt && shotVoice) {
+            txt.textContent = value === 'default'
+              ? T('voices.shot_model_voice', "This shot: the model's own voice")
+              : (activeChars.length > 1
+                ? T('voices.shot_voice_rest', 'Lines without their own voice speak in {name}', {name: (voicesLookup(value) || {}).name || value})
+                : T('voices.shot_voice', 'This shot speaks in {name}', {name: (voicesLookup(value) || {}).name || value}));
+          }
+        }
+        if (withChars && !shotVoice) el.hidden = true;
+      }
+      if (voicedChars.length > 1 || flexOn) {
+        const mp = document.getElementById('renderVoiceMethod');
+        if (mp && mp.value === 'h3_reference') mp.value = 'voice_pass';
+      }
+    }
+  }
+}
+function voicesShotReset() {
+  const select = document.getElementById('renderVoice');
+  if (select) select.value = 'inherit';
+  voicesSyncRenderField();
+}
+
+// ---- A character's voice, on its own chip (feedback 4) ----------------------------------------
+// The mark every character chip carries once picked: a mic when the character has a voice, a small
+// "no voice yet" mark when it does not. Both open one small menu (charVoiceMenuOpen).
+function voiceAssignedName(c) {
+  const id = (voicesData.assignments || {})[c.id];
+  const v = id ? voicesLookup(id) : null;
+  if (v) return v.name;
+  const own = (voicesData.character_voices || []).find(x => x.id === 'character:' + c.id);
+  return own ? (own.name || c.name || c.id) : '';
+}
+function voiceMarkHtml(c, active, target) {
+  if (!c) return '';
+  const tgt = target ? ` data-cv-target="${charactersEscapeAttr(target)}"` : '';
+  const name = c.name || c.id;
+  const id = charactersEscapeAttr(c.id);
+  if (c.has_voice) {
+    const vn = voiceAssignedName(c);
+    const tip = vn ? T('voices.mark_speaks_in', '{name} speaks in {voice} · click for this shot\'s voice', {name, voice: vn})
+      : T('voices.mark_own_voice', '{name} speaks in their own voice · click for this shot\'s voice', {name});
+    return active
+      ? `<span class="cv-mark is-voiced" data-cv-char="${id}"${tgt} role="button" tabindex="0" title="${charactersEscapeAttr(tip)}" aria-label="${charactersEscapeAttr(tip)}"><span class="pi" data-icon="voice" aria-hidden="true"></span></span>`
+      : `<span class="cv-mark is-voiced is-quiet" title="${charactersEscapeAttr(tip)}"><span class="pi" data-icon="voice" aria-hidden="true"></span></span>`;
+  }
+  if (!active) return '';
+  const tip = T('voices.mark_no_voice', 'No voice yet: the model voices {name}. Click to add a voice.', {name});
+  return `<span class="cv-mark is-none" data-cv-char="${id}"${tgt} role="button" tabindex="0" title="${charactersEscapeAttr(tip)}" aria-label="${charactersEscapeAttr(tip)}"><span class="pi" data-icon="novoice" aria-hidden="true"></span></span>`;
+}
+function _cvChar(id) {
+  return (Array.isArray(globalThis._manualCharacters) ? globalThis._manualCharacters : []).find(c => c && c.id === id) || null;
+}
+function charVoiceMenuClose() {
+  const menu = document.getElementById('charVoiceMenu');
+  if (menu) { menu.hidden = true; menu.innerHTML = ''; delete menu.dataset.char; }
+}
+function charVoiceMenuOpen(id, anchor) {
+  const menu = document.getElementById('charVoiceMenu');
+  const c = _cvChar(id) || (anchor && anchor.dataset.cvTarget === 'osVoice' ? { id, name: (anchor.closest('[data-os-character]')?.textContent || id).trim(), has_voice: anchor.classList.contains('is-voiced') } : null);
+  const target = (anchor && anchor.dataset.cvTarget) || 'renderVoice';
+  if (!menu || !c) return;
+  if (!menu.hidden && menu.dataset.char === id) { charVoiceMenuClose(); return; }
+  const name = c.name || c.id;
+  const esc = charactersEscapeHtml, attr = charactersEscapeAttr;
+  const item = (act, val, label, on) => `<button type="button" class="cvm-item${on ? ' is-on' : ''}" role="menuitemradio" aria-checked="${on ? 'true' : 'false'}" data-cvm="${act}" data-cvm-val="${attr(val)}">${esc(label)}</button>`;
+  const rows = [];
+  // This shot's voice, for every character (Codex r4-1 #2/#3): their own (or the model's, when they
+  // have none), any saved voice, or the model's own. A Load Params that carried a voice for a
+  // character without one stays visible and changeable here.
+  const shot = document.getElementById(target)?.value || 'inherit';
+  const own = c.has_voice ? voiceAssignedName(c) : '';
+  rows.push(`<div class="cvm-head">${esc(c.has_voice ? T('voices.menu_shot_head', "This shot's voice") : T('voices.menu_add_head', '{name} has no voice yet', {name}))}</div>`);
+  rows.push(item('shot', 'inherit', c.has_voice
+    ? (own ? T('voices.menu_own_named', 'Their own ({voice})', {voice: own}) : T('voices.menu_own', 'Their own voice'))
+    : T('voices.menu_model', 'Let the model voice them'), shot === 'inherit'));
+  for (const v of voicesPickList()) {
+    // Still-training voices stay offered, as in the old picker: H3 References needs only the sample.
+    if (own && v.label === own) continue;
+    rows.push(item('shot', v.id, c.has_voice ? v.label : T('voices.menu_this_shot', '{voice}, this shot', {voice: v.label}), shot === v.id));
+  }
+  if (c.has_voice || shot === 'default') rows.push(item('shot', 'default', T('voices.model_voice', 'The model’s own voice'), shot === 'default'));
+  const method = document.getElementById('renderVoiceMethod');
+  const methodRow = document.getElementById('renderVoiceMethodRow');
+  if (target === 'renderVoice' && method && methodRow && !methodRow.hidden && currentEngine() === 'h3') {
+    rows.push(`<div class="cvm-head">${esc(T('voices.menu_how_head', 'How the voice goes in'))}</div>`);
+    for (const o of method.options) rows.push(item('method', o.value, o.textContent, method.value === o.value));
+  }
+  if (!c.has_voice) {
+    const lib = (voicesData.voices || []).filter(v => v.training === 'ready');
+    if (lib.length) rows.push(`<div class="cvm-head">${esc(T('voices.menu_keep_head', 'Give them a voice for good'))}</div>`);
+    for (const v of lib) rows.push(item('assign', v.id, T('voices.menu_use', 'Give them {voice}', {voice: voicesLabel(v)}), false));
+  }
+  rows.push(`<div class="cvm-sep"></div>`);
+  rows.push(`<button type="button" class="cvm-item cvm-lib" data-cvm="library" data-cvm-val="">${esc(c.has_voice ? T('voices.menu_library', 'Your voices…') : T('voices.menu_new', 'Add a new voice…'))}</button>`);
+  menu.innerHTML = rows.join('');
+  menu.dataset.char = id;
+  menu.dataset.target = target;
+  menu.hidden = false;
+  const r = anchor.getBoundingClientRect();
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  menu.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left)) + 'px';
+  const below = r.bottom + 6;
+  let top = below + h > window.innerHeight - 8 ? r.top - h - 6 : below;
+  top = Math.max(8, Math.min(top, window.innerHeight - h - 8));   // a long library scrolls inside (CSS max-height)
+  menu.style.top = top + 'px';
+  menu.querySelector('.cvm-item')?.focus();
+}
+async function _cvmPick(btn) {
+  const menu = document.getElementById('charVoiceMenu');
+  const id = menu?.dataset.char;
+  const act = btn.dataset.cvm, val = btn.dataset.cvmVal;
+  if (act === 'shot') {
+    const sel = document.getElementById(menu?.dataset.target || 'renderVoice');
+    if (sel) { if (![...sel.options].some(o => o.value === val)) sel.innerHTML = voicesOptions(val); sel.value = val; }
+    voicesSyncRenderField();
+  } else if (act === 'method') {
+    const m = document.getElementById('renderVoiceMethod');
+    if (m) { m.value = val; m.dispatchEvent(new Event('change', {bubbles: true})); }
+    voicesSyncRenderField();
+  } else if (act === 'assign' && id) {
+    try {
+      const response = await fetch('/voices/assign', {method: 'POST', body: new URLSearchParams({character_id: id, voice_id: val})});
+      const data = await response.json(); if (!response.ok) throw new Error(data.error);
+      voicesData.assignments[id] = val;
+      if (typeof refreshManualCharacters === 'function') await refreshManualCharacters();
+      await voicesRefresh();
+    } catch (e) { if (typeof phosToast === 'function') phosToast(e.message, { kind: 'danger' }); else alert(e.message); }
+  } else if (act === 'library') {
+    charVoiceMenuClose();
+    voicesOpen();
+    return;
+  }
+  charVoiceMenuClose();
+}
+// Capture phase: the mark sits inside the chip's own button, so it must answer before the chip's
+// click (which would pick or unpick the character).
+document.addEventListener('click', e => {
+  const mark = e.target.closest && e.target.closest('[data-cv-char]');
+  if (mark) { e.preventDefault(); e.stopPropagation(); charVoiceMenuOpen(mark.dataset.cvChar, mark); return; }
+  const pick = e.target.closest && e.target.closest('#charVoiceMenu [data-cvm]');
+  if (pick) { e.preventDefault(); _cvmPick(pick); return; }
+  if (!(e.target.closest && e.target.closest('#charVoiceMenu'))) charVoiceMenuClose();
+}, true);
+document.addEventListener('keydown', e => {
+  const mark = e.target.closest && e.target.closest('[data-cv-char]');
+  if (mark && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); e.stopPropagation(); charVoiceMenuOpen(mark.dataset.cvChar, mark); return; }
+  if (e.key === 'Escape' && !document.getElementById('charVoiceMenu')?.hidden) { e.stopPropagation(); charVoiceMenuClose(); }
+}, true);
+Object.assign(globalThis, {voicesSyncRenderField, voicesLookup, voicesShotReset, voiceMarkHtml, charVoiceMenuOpen, charVoiceMenuClose});
+
+let newCharacterInvoker = null;
+async function newCharacterOpen() {
+  newCharacterInvoker = document.activeElement;
+  closeCharactersManageModal();
+  const modal = document.getElementById('newCharacterModal');
+  modal.hidden = false;
+  document.getElementById('newCharacterMessage').textContent = '';
+  try {
+    await voicesRefresh();
+    document.getElementById('newCharacterVoice').innerHTML = voicesOptions('', false);
+  } catch (e) { document.getElementById('newCharacterMessage').textContent = e.message; }
+  document.getElementById('newCharacterName').focus();
+}
+function newCharacterClose() {
+  document.getElementById('newCharacterModal').hidden = true;
+  newCharacterInvoker?.focus();
+}
+async function newCharacterSave() {
+  const form = document.getElementById('newCharacterForm');
+  const message = document.getElementById('newCharacterMessage');
+  const files = Array.from(document.getElementById('newCharacterPictures').files);
+  if (files.length > 3) { message.textContent = T('characters.new_max', 'Choose up to three pictures.'); return; }
+  const name = document.getElementById('newCharacterName').value.trim();
+  const clip = document.getElementById('newCharacterClip').files[0];
+  let voice = document.getElementById('newCharacterVoice').value;
+  const buttons = form.querySelectorAll('button');
+  buttons.forEach(b => { b.disabled = true; });
+  message.textContent = T('characters.new_saving', 'Saving character…');
+  try {
+    if (clip) {
+      const upload = new FormData(); upload.append('name', name); upload.append('file', clip);
+      const response = await fetch('/voices/upload', {method: 'POST', body: upload});
+      const data = await response.json(); if (!response.ok) throw new Error(data.error);
+      voice = data.voice.id;
+      // If saving pictures fails, retry uses this saved voice without
+      // importing the same clip and scheduling training a second time.
+      await voicesRefresh();
+      document.getElementById('newCharacterVoice').innerHTML = voicesOptions(voice, false);
+      document.getElementById('newCharacterClip').value = '';
+    }
+    const body = new FormData(); body.append('name', name); body.append('voice_id', voice);
+    body.append('picture_count', String(files.length));
+    files.forEach((file, i) => body.append('picture' + i, file));
+    const response = await fetch('/characters/create', {method: 'POST', body});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error);
+    await refreshManualCharacters();
+    setMode('character'); applyCharacterSelection(data.character.id);
+    const train = document.getElementById('newCharacterTrain').checked;
+    form.reset(); newCharacterClose();
+    if (train) {
+      workflowSwitch('train');
+      document.getElementById('trainTrigger').value = data.character.id;
+      document.getElementById('trainTriggerExample').textContent = data.character.id;
+      if (files.length) await trainUploadFiles(files);
+    }
+  } catch (e) { message.textContent = e.message; }
+  finally { buttons.forEach(b => { b.disabled = false; }); }
+}
+Object.assign(globalThis, {newCharacterOpen, newCharacterClose, newCharacterSave});
+
+let characterReferenceSnapshot = null;
+function characterSyncReferences() {
+  _renderCharsAppliedNote();
+  // On Hailuo H3 the Pictures area owns the picture fields (characters join Who's in it there).
+  if (typeof picturesActive === 'function' && picturesActive()) {
+    if (typeof voicesSyncRenderField === "function") voicesSyncRenderField();
+    return;
+  }
+  const keys = ['h3_reference', 'h3_reference2', 'h3_reference3'];
+  const sw = document.getElementById('h3_refs');
+  if (!sw) return;
+  const c = _manualCharacters.find(x => x.id === _selectedCharacterId);
+  const pictures = (c && c.pictures) || [];
+  const active = currentEngine() === 'h3' && currentMode === 'character' && pictures.length > 0;
+  if (active) {
+    if (!characterReferenceSnapshot) characterReferenceSnapshot = {
+      checked: sw.checked, pictures: keys.map(k => document.getElementById(k)?.value || '')
+    };
+    sw.checked = true;
+    keys.forEach((k, i) => {
+      if (document.getElementById(k)?.value !== (pictures[i] || ''))
+        pickerSetImage(k, pictures[i] || '', {snapAspect: false});
+    });
+  } else if (characterReferenceSnapshot) {
+    const saved = characterReferenceSnapshot; characterReferenceSnapshot = null;
+    sw.checked = saved.checked;
+    keys.forEach((k, i) => pickerSetImage(k, saved.pictures[i], {snapAspect: false}));
+  }
+  sw.disabled = !!active;
+  _h3RefsUpdate();
+  if (typeof voicesSyncRenderField === "function") voicesSyncRenderField();
+}
+Object.assign(globalThis, {characterSyncReferences});

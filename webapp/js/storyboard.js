@@ -232,13 +232,6 @@ function sbInit() {
   } else { sbRenderCast(); }
   sbConceptInput();
   sbMustInput();
-  const sbAspectBtns = document.querySelectorAll('#sbAspectGroup .pill-btn');
-  sbAspectBtns.forEach(b => {
-    b.onclick = () => {
-      sbAspectBtns.forEach(x => x.classList.remove('active'));
-      b.classList.add('active');
-    };
-  });
   // Restore the last board the user was on, same idiom as phos_workflow.
   let last = '';
   try { last = localStorage.getItem('phos_sb_open') || ''; } catch (e) {}
@@ -355,35 +348,6 @@ async function sbTick() {
   else await sbRefreshBoards();
 }
 
-function sbApplyStylePreset(style) {
-  const el = sbEl('sbStyle');
-  if (el) {
-    el.value = style;
-    el.focus();
-  }
-}
-window.sbApplyStylePreset = sbApplyStylePreset;
-
-function sbOpenStillLightbox(path, title) {
-  if (!path) return;
-  const lb = document.getElementById('expandLightbox');
-  const stage = document.getElementById('expandStage');
-  const meta = document.getElementById('expandMeta');
-  if (!lb || !stage) return;
-  document.querySelectorAll('video, audio').forEach(m => {
-    try { m.pause(); } catch (e) {}
-  });
-  stage.innerHTML = `<img src="/image?path=${encodeURIComponent(path)}" alt="${escapeHtml(title || 'Still image')}" style="max-width:92vw;max-height:88vh;object-fit:contain;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.85);cursor:pointer;" onclick="closeExpandLightbox()" title="انقر للإغلاق / Click to close">`;
-  if (meta) {
-    meta.textContent = title || (path ? path.split('/').pop() : '') || '';
-  }
-  const actions = document.getElementById('expandActions');
-  if (actions) actions.innerHTML = '';
-  lb.classList.remove('is-idle');
-  lb.style.display = 'flex';
-}
-window.sbOpenStillLightbox = sbOpenStillLightbox;
-
 // ---- the brief -------------------------------------------------------------
 let _sbDraftTimer = null;
 function sbConceptInput() {
@@ -475,12 +439,6 @@ function sbSetTake(secs) {
   _sbTake = Number(secs) || 60;
   document.querySelectorAll('#sbTakeGroup .pill-btn').forEach(b =>
     b.classList.toggle('active', Number(b.dataset.sbTake) === _sbTake));
-}
-let _sbAspect = '16:9';
-function sbSetAspect(aspect) {
-  _sbAspect = aspect || '16:9';
-  document.querySelectorAll('#sbAspectGroup .pill-btn').forEach(b =>
-    b.classList.toggle('active', b.dataset.sbAspect === _sbAspect));
 }
 function sbShotsValue() {
   if (_sbTake) return Math.round(_sbTake / 5);
@@ -601,7 +559,7 @@ function sbEngineChip(id) {
          || { id: id, label: (id || 'ltx').toUpperCase(), mark: 'eng-mark-ltx',
               accent: '', accent_dim: '', accent_soft: '', tagline: '' };
   const why = id === 'h3'
-    ? T('storyboard.renders_on_hailuo_h3_video', 'Renders on Hailuo H3 — video, dialogue and sound together. A 75 GB install.')
+    ? T('storyboard.renders_on_h3_size', 'Renders on Hailuo H3 — video, dialogue and sound together. A {gb} GB download.', {gb: _h3SizeGb('download_gb')})
     : T('storyboard.renders_on_ltx_ships_with', 'Renders on LTX — ships with the panel, and the only engine that loads a trained character.');
   return `<span class="sb-chip sb-chip-engine" data-engine="${escapeHtml(e.id)}"
       style="--eng-accent:${escapeHtml(e.accent)};--eng-dim:${escapeHtml(e.accent_dim)};--eng-soft:${escapeHtml(e.accent_soft)}"
@@ -678,7 +636,7 @@ function sbEnginePickerHtml(active) {
     const title = o.key === 'auto'
         ? T('storyboard.the_plan_decides_per_shot', 'The plan decides per shot: a shot with one of your trained characters goes to LTX, everything else to Hailuo H3.')
       : offer ? distText(T('storyboard.hailuo_h3_isn_t_installed', 'Hailuo H3 isn’t installed yet — install it from the Phosphene sidebar in Pinokio.'),
-                         T('storyboard.hailuo_h3_isn_t_downloaded', 'Hailuo H3 isn’t downloaded yet: click to download it (about 75 GB, once).'))
+                         T('storyboard.h3_not_downloaded_size', 'Hailuo H3 isn’t downloaded yet: click to download it (about {gb} GB, once).', {gb: _h3SizeGb('download_gb')}))
       : blocked ? T('storyboard.this_mac_can_t_run', 'This Mac can’t run Hailuo H3.')
       : o.key === 'h3' ? T('storyboard.every_shot_on_hailuo_h3', 'Every shot on Hailuo H3 — it renders dialogue, voices and sound with the picture. No trained characters.')
       : T('storyboard.every_shot_on_ltx_the', 'Every shot on LTX — the built-in engine, and the only one that loads a trained character.');
@@ -803,9 +761,6 @@ async function sbPlan() {
   if (sbEl('sbAnchorStills')) fd.set('anchor_stills', sbEl('sbAnchorStills').checked ? '1' : '0');
   if (sbEl('sbStillsFirst')) fd.set('stills_first', sbEl('sbStillsFirst').checked ? '1' : '0');
   if (sbEl('sbLongWindows')) fd.set('long_windows', sbEl('sbLongWindows').checked ? '1' : '0');
-  const aspectBtn = document.querySelector('#sbAspectGroup .pill-btn.active');
-  const aspect = (aspectBtn && aspectBtn.dataset.sbAspect) || '16:9';
-  fd.set('aspect', aspect);
   let r;
   try {
     r = await (await fetch('/storyboard/plan', { method: 'POST', body: fd })).json();
@@ -848,6 +803,8 @@ function sbTrackInput() {
       ? TP('storyboard.music_video_one_shot_per_bars', Number(bars), {one: 'music video — one shot per {count} bar', other: 'music video — one shot per {count} bars'}, {count: bars})
         + ' on the downbeat; the track replaces the clips\' own sound and sets the shot count'
       : T('storyboard.optional_a_track_makes_it', 'optional — a track makes it a music video cut to the beat');
+    // Feedback 3: the line is one ellipsised row now; the whole sentence rides as its tooltip.
+    meta.title = meta.textContent;
   }
   if (row) row.classList.toggle('is-standing-down', !!path);
 }
@@ -1281,7 +1238,6 @@ function sbRenderPlan(r) {
     const el = sbEl(id);
     if (el && key in b) el.checked = !!b[key];
   }
-  if (b.aspect) sbSetAspect(b.aspect);
   sbStillsFirstSync();
   // 4.17: the brief's Length (shot count / One-take seconds) and Engine are
   // the NEW-film form — the next "Plan" reads them. Opening a board used to
@@ -1476,6 +1432,8 @@ function sbRenderPlan(r) {
   }
   if (r.h3_available && mode !== 'auto') engText += T('storyboard.change_it_in_re_plan', ' Change it in Re-plan.');
   sbEl('sbEngineNoteText').innerHTML = engText;
+  const mvBar = sbEl('sbMvBar');
+  if (mvBar) mvBar.hidden = !(typeof sbMusicVideoBlock === 'function' && sbMusicVideoBlock());
 
   // --- run bar / action bar ---
   sbRenderRunBar(r);
@@ -1768,9 +1726,8 @@ function sbShotCard(s, r, errs) {
     && !s.still_approved;
   const stillBlock = s.still ? `
     <div class="sb-still${awaitingApproval ? ' sb-still-awaiting' : ''}" title="${userStill ? T('storyboard.the_photo_this_shot_starts', 'The photo this shot starts from') : T('storyboard.the_still_this_shot_starts', 'The still this shot starts from')}">
-      <div class="sb-still-thumb" data-still="${escapeHtml(s.still)}" data-title="${escapeHtml(s.title ? ('Shot ' + n + ': ' + s.title) : ('Shot ' + n))}" onclick="sbOpenStillLightbox(this.getAttribute('data-still'), this.getAttribute('data-title'))" style="cursor:pointer;" title="${TA('storyboard.open_the_still', 'Open the still')}">
-        <img src="/image?w=480&path=${encodeURIComponent(s.still)}" alt="Anchor still for shot ${n}" loading="lazy">
-      </div>
+      <a href="/image?path=${encodeURIComponent(s.still)}" target="_blank" rel="noopener" title="${TA('storyboard.open_the_still', 'Open the still')}">
+        <img src="/image?w=480&path=${encodeURIComponent(s.still)}" alt="Anchor still for shot ${n}" loading="lazy"></a>
       <span class="sb-still-tag">${awaitingApproval ? T('storyboard.approve_this_still_before_it', 'approve this still before it renders') : userStill ? T('storyboard.starts_from_your_photo', 'starts from your photo') : T('storyboard.starts_from_this_still', 'starts from this still')}</span>
       ${awaitingApproval ? `
       <button type="button" class="sb-err-fix sb-still-approve" data-act="approve-still" title="${TA('storyboard.render_the_video_from_this', 'Render the video from this still')}">${T('storyboard.approve', 'Approve')}</button>` : ''}
@@ -1822,19 +1779,40 @@ function sbShotCard(s, r, errs) {
     ? `<span class="sb-chip sb-chip-singing" title="${TA('storyboard.singing_shots_are_locked_to', 'Singing shots are locked to the song — mode, length and order can\'t change here.')}">
          Singing${mv.section ? ' · ' + escapeHtml(mv.section) : ''} · ${sbFmtClock(mv.film_start || 0)}
        </span>` : '';
+  // 29 Nov 2026 (tickets ZB8XPWA6, PZWH2VYA): THE PERSON HAS THE LAST WORD
+  // on which shots sing. Every music-video shot carries a Sings / B-roll
+  // switch; flipping it keeps the shot's place in the song (the server swaps
+  // the picture, the audio and the prompt, never the timing).
+  const mvBusy = s.status === 'rendering' || s.status === 'queued';
+  const mvKindSeg = mv ? `
+      <div class="sb-seg sb-mv-kind" role="group" aria-label="${TA('storyboard.mv_sings_or_broll', 'Sings or B-roll')}">
+        <button type="button" class="sb-seg-btn ${mv.kind === 'singing' ? 'active' : ''}" data-act="mvkind" data-kind="singing" ${mvBusy ? 'disabled' : ''}
+                title="${TA('storyboard.mv_sings_title', 'Lip-syncs to the song from this shot\'s own second of it')}">${T('storyboard.mv_sings', 'Sings')}</button>
+        <button type="button" class="sb-seg-btn ${mv.kind === 'broll' ? 'active' : ''}" data-act="mvkind" data-kind="broll" ${mvBusy ? 'disabled' : ''}
+                title="${TA('storyboard.mv_broll_title', 'A picture with a slow move — nobody sings in it')}">${T('storyboard.mv_broll', 'B-roll')}</button>
+      </div>` : '';
+  // A music-video shot's LENGTH moves the cut it shares with the next shot,
+  // so nothing else in the film slides off the song (the old select changed
+  // one shot and pushed every later singing shot off its words, which is why
+  // singing shots were locked at whatever the plan said - "the first shot
+  // is always 10 s and can't be changed").
+  const mvLen = mv ? `<label class="sb-mv-len" title="${TA('storyboard.mv_length_title', 'Seconds. Changing it moves the cut with the next shot, so the rest of the film stays on the song.')}">
+        <input type="number" class="sb-select sb-shot-dur" data-act="mvlen" min="1" max="10" step="0.5"
+               value="${Number(s.duration_s || 0).toFixed(1)}" aria-label="${TA('storyboard.length', 'Length')}" ${mvBusy ? 'disabled' : ''}> s</label>` : '';
 
   return `<li class="sb-shot ${mine.length ? 'has-error' : ''} ${locked ? 'is-locked' : ''}"
       data-n="${n}" draggable="${locked || singingLocked ? 'false' : 'true'}" tabindex="0">
     <div class="sb-shot-head">
       <span class="sb-shot-n">${String(n).padStart(2, '0')}</span>
-      ${singingLocked ? singingChip : `
+      ${mvKindSeg}
+      ${singingLocked ? singingChip : mv ? '' : `
       <div class="sb-seg" role="group" aria-label="${TA('storyboard.shot_type', 'Shot type')}">
         <button type="button" class="sb-seg-btn ${isChar ? '' : 'active'}" data-act="mode" data-mode="text" ${locked ? 'disabled' : ''}>${T('storyboard.text', 'Text')}</button>
         <button type="button" class="sb-seg-btn ${isChar ? 'active' : ''}" data-act="mode" data-mode="character"
                 ${locked || noCast ? 'disabled' : ''} ${noCast ? 'title="No trained characters on this Mac yet — train one in the Train tab."' : ''}>${T('storyboard.character', 'Character')}</button>
       </div>`}
       <select class="sb-select sb-shot-char" data-act="char" aria-label="${TA('storyboard.who_s_in_this_shot', 'Who\'s in this shot')}" ${locked ? 'disabled' : ''} ${noCast ? 'hidden' : ''}>${opts}</select>
-      <select class="sb-select sb-shot-dur" data-act="dur" aria-label="${TA('storyboard.length', 'Length')}" ${locked || singingLocked ? 'disabled' : ''} ${singingLocked ? 'title="Locked to the song — its length is the words it sings."' : ''}>${durOpts}</select>
+      ${mv ? mvLen : `<select class="sb-select sb-shot-dur" data-act="dur" aria-label="${TA('storyboard.length', 'Length')}" ${locked || singingLocked ? 'disabled' : ''} ${singingLocked ? 'title="Locked to the song — its length is the words it sings."' : ''}>${durOpts}</select>`}
       ${sbEngineChip(engine)}
       ${isChar && /<d>\s*(?!<\/\s*d\s*>)\S/i.test(s.prompt || '')
         ? `<span class="sb-chip sb-chip-voice" title="${TA('storyboard.this_shot_has_spoken_lines', 'This shot has spoken lines, so the character\'s voice loads.')}">voice</span>`
@@ -2238,6 +2216,15 @@ function sbShotAction(n, act, el, ev) {
       break;
     }
     case 'dur': s.duration_s = Number(el.value); break;
+    case 'mvkind':
+      sbMusicVideoEdit('/music/video/shot', { uid: s.uid || '', n: String(n), kind: el.dataset.kind });
+      return;
+    case 'mvlen':
+      // The click that focuses the field reaches here too; only a finished
+      // edit (change: Enter or leaving the field) moves the cut.
+      if (!ev || ev.type !== 'change') return;
+      sbMusicVideoEdit('/music/video/shot_length', { uid: s.uid || '', n: String(n), seconds: String(el.value) });
+      return;
     case 'prompt': s.prompt = el.value; break;
     case 'seed': s.seed = el.value === '' ? -1 : Number(el.value); break;
     case 'seedtoggle': {
@@ -2583,6 +2570,34 @@ function sbMusicVideoBlock() {
   const board = ((SB.payload || {}).board) || {};
   const mv = board.music_video;
   return (mv && typeof mv === 'object' && mv.song) ? mv : null;
+}
+
+// 29 Nov 2026: the per-shot music-video controls (Sings / B-roll, a length
+// that moves one cut, Every shot sings). They edit the board ON THE SERVER,
+// which owns the tiling, so a save still waiting in this page is sent first -
+// otherwise it would land after the edit and put the old shot back.
+async function sbMusicVideoEdit(url, fields) {
+  if (SB.saveTimer) { clearTimeout(SB.saveTimer); SB.saveTimer = null; await sbFlushSave(); }
+  const bid = SB.id;
+  const fd = new URLSearchParams();
+  fd.set('board_id', bid);
+  Object.keys(fields || {}).forEach(k => fd.set(k, fields[k]));
+  let r;
+  try { r = await (await fetch(url, { method: 'POST', body: fd })).json(); }
+  catch (e) { r = { ok: false, error: String(e) }; }
+  if (!r || !r.ok) {
+    phosToast((r && r.error) || T('storyboard.mv_edit_failed', 'That change could not be saved.'), { kind: 'danger', duration: 6000 });
+  } else if (r.changed && r.changed.length && typeof fields.kind === 'string' && url.indexOf('every_shot') >= 0) {
+    phosToast(TP('storyboard.mv_every_shot_sings_done', r.changed.length,
+      {one: '{count} more shot sings now — render it to see the mouth move.', other: '{count} more shots sing now — render them to see the mouths move.'},
+      {count: r.changed.length}), { kind: 'success' });
+  }
+  if (bid === SB.id) await sbLoad(bid, true);
+}
+
+async function sbEveryShotSings() {
+  if (!sbMusicVideoBlock()) return;
+  await sbMusicVideoEdit('/music/video/every_shot', { kind: 'singing' });
 }
 
 // Join the shots and lay the song under them, unbroken. The lip-sync survives
@@ -2976,8 +2991,6 @@ document.addEventListener('click', (ev) => {
   if (chip) { sbSetShots(chip.dataset.sbShots === 'take' ? 'take' : Number(chip.dataset.sbShots)); return; }
   const tk = ev.target.closest && ev.target.closest('#sbTakeGroup [data-sb-take]');
   if (tk) { sbSetTake(tk.dataset.sbTake); return; }
-  const asp = ev.target.closest && ev.target.closest('#sbAspectGroup [data-sb-aspect]');
-  if (asp) { sbSetAspect(asp.dataset.sbAspect); return; }
   const eng = ev.target.closest && ev.target.closest('#sbEngineGroup [data-sb-engine]');
   if (eng) { sbSetEngineMode(eng.dataset.sbEngine); return; }
   const reng = ev.target.closest && ev.target.closest('#sbReplanEngineGroup [data-sb-engine]');
@@ -3159,7 +3172,7 @@ Object.assign(globalThis, {
   sbSetStage, sbPlayBoard, sbSetShotView, sbGridTileOpen, sbRenderPlan, sbRenderRemaining, sbAddShot,
   sbTitleSave, sbRenderDrafts, sbFinish, sbRewrite, sbDismissDraftHint, sbMakeFinal,
   sbStopShot, sbStopFilm, sbExport, sbFilmOpen,
-  sbMusicVideoBlock, sbFilmWithTheSong,
+  sbMusicVideoBlock, sbFilmWithTheSong, sbEveryShotSings,
   sbFilmPaint, sbBoardChip, sbRowAction, sbAddActiveToBoard,
   sbOpenFromClip, sbPollHook,
   // inline-handler targets: generated markup resolves these through the

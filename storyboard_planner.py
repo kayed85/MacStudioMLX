@@ -541,36 +541,9 @@ Every other shot in the film has NEITHER key.
 """
 
 
-def _detect_arabic_brief(concept: str, style: str = "", must: Iterable[str] = ()) -> Tuple[bool, str]:
-    """Detect if the brief requests Arabic and resolve any specified dialect."""
-    text = " ".join([str(concept or ""), str(style or "")] + [str(m) for m in (must or [])])
-    is_ar = bool(re.search(r'[\u0600-\u06FF]', text))
-    lower = text.lower()
-    dialect = "Arabic"
-    if any(k in text for k in ["أردني", "أردنية", "الاردن", "الاردنية", "اردني", "اردنية"]) or "jordanian" in lower:
-        dialect = "Jordanian Arabic (عامية أردنية)"
-        is_ar = True
-    elif any(k in text for k in ["شامي", "شامية", "سوري", "لبناني", "فلسطيني"]) or any(k in lower for k in ["levantine", "syrian", "lebanese", "palestinian"]):
-        dialect = "Levantine Arabic (لهجة شامية)"
-        is_ar = True
-    elif any(k in text for k in ["مصري", "مصرية"]) or "egyptian" in lower:
-        dialect = "Egyptian Arabic (لهجة مصرية)"
-        is_ar = True
-    elif any(k in text for k in ["خليجي", "خليجية", "سعودي", "سعودية", "إماراتي"]) or any(k in lower for k in ["gulf", "saudi", "khaliji"]):
-        dialect = "Gulf Arabic (لهجة خليجية)"
-        is_ar = True
-    elif is_ar or "arabic" in lower or "عربي" in text or "عربية" in text:
-        dialect = "Arabic (عربي)"
-        is_ar = True
-    return is_ar, dialect
-
-
 def _build_system_prompt(engine_hint: str, has_characters: bool,
-                         allow_hidden: bool = False,
-                         aspect: str = "16:9",
-                         arabic_mode: bool = False,
-                         dialect: str = "Arabic") -> str:
-    h3_dialect_doc = """\
+                         allow_hidden: bool = False) -> str:
+    dialect = """\
 THE TARGET DIALECT
 
 Your "description", "soundscape" and "music" for an H3 shot are assembled by the program
@@ -643,7 +616,7 @@ other keys. Do not wrap the object in an array.
         parts.append("EVERY shot in this film uses the LTX register shown above, whether or\n"
                      "not it has a character_id. Never write [Shot 1], <d> tags or field labels.\n")
     else:
-        parts.append(h3_dialect_doc)
+        parts.append(dialect)
         parts.append(_H3_EXAMPLES)
         if has_characters and engine_hint != "h3":
             parts.append(_LTX_EXAMPLE)
@@ -690,48 +663,6 @@ nothing. Replace each with the visible fact underneath it.
             "FACES: this brief explicitly asked for hidden or obscured faces, so L11 is "
             "relaxed for the shots where the brief wants it - you may use \"hidden\" as a\n"
             "\"face\" value on those shots. Every other shot still keeps its face readable.\n")
-    if aspect == "9:16":
-        parts.append("""\
-CAMERA FRAMING & COMPOSITION: VERTICAL 9:16 (Instagram Reels / TikTok / Shorts)
-The entire film is shot and composed strictly for vertical mobile display (9:16 portrait).
-- Keep human subjects and faces centered horizontally with generous headroom.
-- Never place critical action or faces near the left/right frame borders where vertical mobile cropping occurs.
-- Prefer vertical medium shots, vertical close-ups, and forward/backward tracking. Avoid wide landscape horizon blocking.
-""")
-    elif aspect == "1:1":
-        parts.append("""\
-CAMERA FRAMING & COMPOSITION: SQUARE 1:1 (Instagram Feed / Square)
-The film is composed strictly for a 1:1 square canvas.
-- Keep subjects and actions balanced in the center with equal margins around the frame.
-""")
-    else:
-        parts.append("""\
-CAMERA FRAMING & COMPOSITION: WIDESCREEN 16:9 (YouTube / Cinema)
-The film is composed for cinematic widescreen 16:9 display.
-""")
-    if arabic_mode:
-        parts.append("""\
-ARABIC DIALOGUE & NATURAL SPEECH ARTICULATION LAWS (مخارج الحروف والشفاه وحركة النطق الطبيعية):
-1. STORY FIDELITY & CHARACTERS:
-   - When the concept requests a specific story (such as "ليلى والذئب" / Little Red Riding Hood):
-     You MUST depict the true classic story! Feature Little Red Riding Hood with her red hooded cloak and basket of treats, the sunlit forest path with towering trees, and the cunning Wolf (الذئب) lurking among the trees. Never replace it with an unrelated modern domestic scene (like playing with toys in an apartment)!
-2. AUTHENTIC ARABIC DIALOGUE:
-   - Spoken dialogue lines MUST be wrapped in `<d>[Arabic] ...</d>` written in genuine Arabic script in %s.
-   - Write natural colloquial phrasing (e.g. عامية أردنية: الذئب: <d>[Arabic] وين رايحة يا حلوة بهالغابة لحالك؟</d> - ليلى: <d>[Arabic] رايحة عند دار ستي، دير بالك تقرب علي!</d>).
-   - Concise spoken lines: 3 to 7 words per 5-second shot for natural pacing.
-   - NEVER write English words or transliteration inside `<d>`.
-3. PHONEME ARTICULATION & NATURAL LIP-SYNC (مخارج الحروف والشفاه تتماشى مع اللفظ):
-   - In the visual description OUTSIDE the `<d>` tag, describe the character speaking with realistic mouth/lip articulation:
-     "Laila, wearing her bright red hooded cloak, speaking with a clear, authentic Arabic voice, her lips and mouth articulating each Arabic syllable and letter naturally with synchronized lip movements and clear pronunciation, says: <d>[Arabic] ...</d>. Exactly as the voice stops speaking, the jaw ceases motion and the mouth settles into a natural closed rest."
-   - Or for the wolf:
-     "The large grey wolf with amber eyes, speaking with a deep authentic Arabic voice, his mouth articulating each Arabic syllable and letter naturally with synchronized lip movements, says: <d>[Arabic] ...</d>. Exactly as the voice stops speaking, the jaw ceases motion and the mouth settles into a natural closed rest."
-4. STRICT CHARACTER APPEARANCE & WARDROBE CONSISTENCY (ثبات مظهر وملابس الشخصيات في كل لقطة):
-   - Every character MUST have identical visual features and identical clothing in EVERY shot they appear in!
-   - NEVER write a generic "The speaker"! Always specify WHO is speaking and WHAT they are wearing:
-     * Laila: "Laila, a 7-year-old girl with dark brown braided hair, wearing her iconic bright red hooded velvet cloak over a white dress with brown leather shoes, holding a woven wicker basket"
-     * Wolf: "The large anthropomorphic grey wolf with thick silver-grey fur and amber eyes"
-   - Repeat the character's exact wardrobe in EVERY shot featuring them so the image generator keeps their clothing 100% consistent!
-""" % dialect)
     return "\n".join(parts)
 
 
@@ -744,34 +675,8 @@ def _build_user_prompt(
     locations: Sequence[Dict[str, str]] = (),
     screenplay: str = "",
     floor_plan: str = "",
-    aspect: str = "16:9",
 ) -> str:
     lines = ["BRIEF", "", "CONCEPT: %s" % concept.strip(), "", "SHOT COUNT: exactly %d shots." % n_shots]
-    is_ar, dialect = _detect_arabic_brief(concept, style, must_include)
-    if is_ar:
-        lines += [
-            "",
-            "STORY FIDELITY: When the concept is a known story or fable (e.g. 'ليلى والذئب' / Little Red Riding Hood):",
-            "  Depict the true story with Little Red Riding Hood in her red cloak carrying her basket, the enchanted forest path, and the wolf.",
-            "  DO NOT invent an unrelated modern room/toy scene.",
-            "",
-            "DIALOGUE LANGUAGE & DIALECT: %s." % dialect,
-            "- Spoken dialogue MUST be written in genuine Arabic script inside `<d>[Arabic] ...</d>` tags.",
-            "- Use natural, expressive conversational phrasing in %s." % dialect,
-            "- Describe the speaker's mouth and lip articulation matching the spoken Arabic letters/phonemes.",
-            "- NEVER write English dialogue inside `<d>` for an Arabic story.",
-            "",
-            "STRICT CHARACTER & WARDROBE CONTINUITY (ثبات الشخصيات والملابس):",
-            "- Maintain 100% IDENTICAL clothing, hairstyle, and appearance for each character in EVERY shot.",
-            "- In every shot of Little Red Riding Hood (Laila), explicitly describe her in her bright red hooded cloak over her white dress with brown boots.",
-            "- In dialogue shots, NEVER say generic 'The speaker' — always name the character (e.g. 'Laila, in her bright red hooded cloak...' or 'The grey wolf with amber eyes...') and repeat their wardrobe.",
-        ]
-    if aspect == "9:16":
-        lines += ["", "TARGET PLATFORM & ASPECT: 9:16 Vertical (Instagram Reels / TikTok / Mobile). Compose shots vertically."]
-    elif aspect == "1:1":
-        lines += ["", "TARGET PLATFORM & ASPECT: 1:1 Square (Instagram Feed). Compose shots centered in square frame."]
-    else:
-        lines += ["", "TARGET PLATFORM & ASPECT: 16:9 Widescreen (YouTube / Cinema)."]
     if style and style.strip():
         lines += ["", "STYLE (applies to every shot; keep it identical across all of them): %s"
                   % style.strip()]
@@ -868,22 +773,21 @@ def _build_user_prompt(
 
 
 _SCREENPLAY_SYSTEM = """\
-You are a master screenwriter. You write the SCENE or story breakdown, not a shot list. Prose and dialogue only.
+You are a screenwriter. You write the SCENE, not a shot list. Prose and dialogue only.
 
 Rules:
-1. STORY FIDELITY & COHESION: If the brief specifies a narrative story, fable, or classic tale (such as 'ليلى والذئب' / Little Red Riding Hood):
-   faithfully depict THAT requested story with its authentic characters, iconic setting, and true story arc (e.g. Little Red Riding Hood in her red hooded cloak carrying her basket, the path through the sunlit forest, and the cunning Wolf).
-   NEVER replace a requested story with an unrelated domestic living room scene!
-2. Give it a shape: an opening, an encounter or turn in the middle, and a clear button at the end.
-3. WRITE THE ACTUAL LINES IN THE REQUESTED LANGUAGE & DIALECT:
-   If the brief is in Arabic or requests an Arabic dialect (e.g. Jordanian / عامية أردنية / شامية):
-   write ALL spoken dialogue lines in genuine Arabic script in that authentic dialect (e.g. الذئب: "وين رايحة يا حلوة بهالغابة؟").
-   NEVER write English dialogue or transliteration.
-   Every line of dialogue is words a person says out loud, in double quotes, attributed by name.
+1. It is ONE continuous scene in ONE place, unless the brief names more. Everyone in it can
+   see and hear everyone else. Do not cut to somewhere nobody could hear the last line.
+2. Give it a shape: an opening, a turn in the middle, and a button at the end. A run of
+   equally-weighted moments is not a scene.
+3. WRITE THE ACTUAL LINES. Every line of dialogue is words a person says out loud, in double
+   quotes, attributed by name. Never "he explains the situation" — write what he says.
+   A sung line works the same way: write the exact lyric in double quotes and mark the
+   attribution "(sings)" after the name. Never "she sings the chorus" — write the words.
 4. Spread the dialogue across the scene. Do not put every line in the first beat.
 5. Some beats have no dialogue at all. Those are where the scene breathes; say what the
    person is DOING instead.
-6. Keep it short: 6-12 beats, one or two sentences each. This is a 30-60 second scene.
+6. Keep it short: 8-14 beats, one or two sentences each. This is a 30-60 second scene.
 
 Output plain text, one beat per line, in this form:
 
@@ -912,8 +816,9 @@ def _screenplay_text(resp: Dict[str, Any]) -> str:
 
 
 # A beat line or an attributed line of dialogue. Anything else is chatter.
-# Supports English and Arabic names (e.g. ليلى: or الذئب:).
-_SCREENPLAY_LINE_RE = re.compile(r"^(?:BEAT\b|[\w\u0600-\u06FF][\w\u0600-\u06FF _\'()-]{0,30}:)")
+# The class carries parentheses so a sung attribution — NAME (sings): "..." —
+# survives the filter; without them every lyric line was silently dropped.
+_SCREENPLAY_LINE_RE = re.compile(r"^(?:BEAT\b|[A-Z][A-Za-z0-9 _\'()-]{0,30}:)")
 
 
 def _build_screenplay_prompt(concept: str, n_shots: int, style: str,
@@ -922,19 +827,6 @@ def _build_screenplay_prompt(concept: str, n_shots: int, style: str,
                              locations: Sequence[Dict[str, str]] = ()) -> str:
     lines = ["CONCEPT: %s" % (concept or "").strip(), "",
              "LENGTH: about %d beats." % max(6, min(14, n_shots))]
-    is_ar, dialect = _detect_arabic_brief(concept, style, must_include)
-    if is_ar:
-        lines += [
-            "",
-            "STORY FIDELITY & LANGUAGE REQUIREMENT:",
-            "- If the concept is a known story or fable (e.g. 'ليلى والذئب' / Little Red Riding Hood):",
-            "  You MUST write the scene faithfully about that story: Little Red Riding Hood (ليلى) in her red cloak meeting the Wolf (الذئب) in the forest.",
-            "  Do NOT replace it with an unrelated domestic scene.",
-            "- DIALOGUE LANGUAGE: ALL dialogue lines MUST be written in genuine Arabic script in %s." % dialect,
-            "- Spoken lines must use authentic natural dialect phrasing (e.g. عامية أردنية طبيعية).",
-            "- Format: NAME: \"line in Arabic\" (e.g. الذئب: \"وين رايحة يا حلوة بهالغابة؟\").",
-            "- NEVER write English dialogue lines."
-        ]
     if cast:
         lines += ["", "WHO IS IN IT:"]
         for c in cast:
@@ -1829,16 +1721,14 @@ def _prose_dialogue(text: str) -> List[str]:
 
 
 def _convert_prose_dialogue(text: str) -> Tuple[str, int]:
-    """Rewrap prose-quoted lines as <d>[Language] ...</d>. Returns (text, count)."""
+    """Rewrap prose-quoted lines as <d>[English] ...</d>. Returns (text, count)."""
     if _has_dialogue(text):
         return text, 0
     n = [0]
 
     def repl(m):
         n[0] += 1
-        content = m.group(2).strip()
-        lang = "Arabic" if re.search(r'[\u0600-\u06FF]', content) else "English"
-        return "%s<d>[%s] %s</d>" % (m.group(1), lang, content)
+        return "%s<d>[English] %s</d>" % (m.group(1), m.group(2).strip())
 
     out = _PROSE_DIALOGUE_RE.sub(repl, text or "")
     if n[0] and "ceases speaking motion" not in out:
@@ -2929,7 +2819,6 @@ def plan_film(
     python_exe: Optional[Any] = None,
     session: Optional[PlannerSession] = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
-    aspect: str = "16:9",
 ) -> Dict[str, Any]:
     """Concept -> film spec that `storyboard.validate_storyboard()` accepts.
 
@@ -3011,15 +2900,13 @@ def plan_film(
     budget = int(max_tokens) if max_tokens else min(
         8192, max(1200, 380 * (1 if fb_mode == "shot" else n_shots) + 500))
 
-    is_ar, dialect = _detect_arabic_brief(concept, style, must)
-    system = _build_system_prompt(engine, bool(cast), allow_hidden, aspect=aspect,
-                                  arabic_mode=is_ar, dialect=dialect)
+    system = _build_system_prompt(engine, bool(cast), allow_hidden)
     if fb_mode == "shot":
         user = _build_shot_feedback_prompt(previous, fb_shot, fb_note)
     elif fb_mode == "film":
         user = _build_film_feedback_prompt(previous, fb_note, n_shots)
     else:
-        user = _build_user_prompt(concept, n_shots, style, cast, must, locs, aspect=aspect)
+        user = _build_user_prompt(concept, n_shots, style, cast, must, locs)
 
     owned = session is None
     sess = session or PlannerSession(model_path=model_path, python_exe=python_exe,
@@ -3087,8 +2974,7 @@ def plan_film(
     # end — arriving silently, through the pass itself.
     if scene_text or floor_plan or _views:
         user = _build_user_prompt(concept, n_shots, style, cast, must, locs,
-                                  screenplay=scene_text, floor_plan=floor_plan,
-                                  aspect=aspect)
+                                  screenplay=scene_text, floor_plan=floor_plan)
     try:
         result = _plan_with_session(
             sess, system=system, user=user, fb_mode=fb_mode, fb_shot=fb_shot,

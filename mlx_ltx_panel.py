@@ -29,6 +29,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -79,9 +80,11 @@ import hostinfo
 import h3_loudness
 import pro_perks
 import pro_speedup
+import pro_speed as _pro_speed   # the Pro window's per-Mac Free -> Pro times (pro-speed.json)
 # 4.20: what install.js fetches before Start and what the panel fetches after
 # (required_files.json -> install). Stdlib only; install.js runs it too.
 import install_plan
+import download_events as _dl_events
 
 # Agent-facing Ideogram 4 caption builder + validator (pure stdlib). Powers
 # the GET /image/agent/schema + POST /image/agent endpoints — a clean JSON
@@ -97,6 +100,7 @@ import report_links as _report_links
 # user-facing sentence that names Pinokio picks its Mac-app variant through
 # distribution.say(); unset (Pinokio) keeps every sentence as it was.
 import app_notice
+import model_fit
 import distribution as _dist
 import site_links as _site_links   # UTM tags on links to phosphene.video
 import agent_discovery
@@ -137,6 +141,7 @@ import storyboard_planner
 # Hailuo H3 prompt guards — short in-prompt sentences against reported H3
 # failures (lines sung, invented rings, dialogue nouns on screen, ellipses).
 # Pure stdlib; applied in run_h3_job_inner right before the runner argv.
+import m5_receipts
 import h3_prompt_guards
 import h3_refs
 # H3 "Write it for me": a local 9B prompt writer (R&D L48), run in a
@@ -2010,6 +2015,13 @@ def _validate_settings_patch(patch: dict) -> tuple[dict, str | None]:
             return {}, f"unknown h3_dit: {v} (auto | bf16 | q8)"
         out["h3_dit"] = v
 
+    # ---- Hailuo H3 pack (small pack vs full install, h3_pack_choice) --------
+    if "h3_pack" in patch:
+        v = str(patch["h3_pack"]).strip().lower()
+        if v not in H3_SMALL_PACKS:
+            return {}, f"unknown h3_pack: {v} (auto | small | q4 | full)"
+        out["h3_pack"] = v
+
     # ---- H3 FP16 VAE decode (on by default since 4.16.0) ----------------
     if "h3_vae_fp16" in patch:
         _v = patch["h3_vae_fp16"]
@@ -2156,6 +2168,7 @@ def get_settings_public() -> dict:
         # the GET never returned it, so any control would open showing "auto"
         # no matter what the user had chosen.
         "h3_dit": str(s.get("h3_dit", "auto") or "auto"),
+        "h3_pack": str(s.get("h3_pack", "auto") or "auto"),
         "h3_vae_fp16": bool(s.get("h3_vae_fp16", True)),
         "update_automatically": bool(s.get("update_automatically", True)),
         "update_banner_dismissed": str(s.get("update_banner_dismissed", "") or ""),
@@ -4029,9 +4042,70 @@ def _h3_turbo_download_bg(target_dir, push_log, asset: dict | None = None) -> No
         push_log(f"[h3:turbo] FAILED: {e}")
 
 
-def _h3_install_turbo(push_log, download_fn=None, embedder_fn=None) -> dict:
+def _h3_turbo_build_v10_bg(target_dir, push_log, runner=None) -> None:
+    """Run scripts/fetch_h3_turbo.py: LightX2V's v1.0 original from its pinned
+    upstream commit, re-laid out on this Mac into the runner layout
+    (digest H3_TURBO_ASSET_SHA256). The same script and the same bytes
+    install_h3.js produced until it stopped fetching Turbo at install time,
+    so a Turbo render after the first-use fetch is the render a fresh install
+    used to give. Standard library only: the panel's own interpreter runs it."""
+    total_mb = H3_TURBO_SOURCE_BYTES // (1 << 20)
+    cmd = [sys.executable, str(ROOT / "scripts" / "fetch_h3_turbo.py"),
+           "--dir", str(target_dir)]
+    try:
+        push_log(f"[h3:turbo] fetching {H3_TURBO_SOURCE_FILE} from {H3_TURBO_REPO} @ "
+                 f"{H3_TURBO_SOURCE_REVISION[:7]} (~{total_mb} MB, MiniMax H3 Community License)")
+        proc = (runner or subprocess.Popen)(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            errors="replace", env=_h3_v13_fetch_env())
+        tail: list[str] = []
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line.startswith("PROGRESS "):
+                try:
+                    done = int(line.split()[1])
+                except (IndexError, ValueError):
+                    continue
+                _set_h3_turbo_dl(status="downloading", mb=done // (1 << 20),
+                                 total_mb=total_mb, error=None)
+                continue
+            if line.startswith("building "):
+                _set_h3_turbo_dl(status="building", mb=total_mb, total_mb=total_mb,
+                                 error=None)
+            if line:
+                tail = (tail + [line])[-4:]
+                push_log(f"[h3:turbo] {line}")
+        rc = proc.wait()
+        if rc != 0 or not h3_turbo_paths()["files_ok"]:
+            raise RuntimeError(" / ".join(tail[-2:]) or f"exit {rc}")
+        target = Path(target_dir) / H3_TURBO_LORA_FILE
+        try:
+            # The runner's per-head copy, as the managed download makes it;
+            # the render retries it if this fails.
+            h3_lora_for_runner(target, push_log)
+        except Exception as e:  # noqa: BLE001
+            push_log(f"[h3:turbo] qkv re-order deferred to the render: {e}")
+        _set_h3_turbo_dl(status="done", mb=total_mb, total_mb=total_mb, error=None)
+    except Exception as e:  # noqa: BLE001
+        _set_h3_turbo_dl(status="error", mb=0, total_mb=total_mb, error=str(e)[:200])
+        push_log(f"[h3:turbo] FAILED: {e}")
+
+
+# Free disk a first-use Turbo v1.0 build needs: the 1.4 GB source plus the
+# 2.0 GB result while both exist, plus a margin (same reasoning as v1.3's).
+H3_TURBO_V10_DISK_NEED_GB = 5.0
+
+
+def _h3_install_turbo(push_log, download_fn=None, embedder_fn=None, *,
+                      build_v10: bool = False) -> dict:
     """Fetch the digest-pinned Turbo adapter on demand (the v4-600 EMA
     adapter, from its author's repo; see _h3_turbo_asset).
+
+    build_v10=True (the first Turbo render, which replaced the install-time
+    fetch in install_h3.js) builds the LightX2V v1.0 repack instead, with
+    the installer's own scripts/fetch_h3_turbo.py, so the adapter a render
+    gets is byte-identical to what a fresh install used to put on disk.
+    The button keeps fetching v4.
 
     An install that already has the v1.0 repack (built locally from upstream
     by scripts/fetch_h3_turbo.py, digest H3_TURBO_ASSET_SHA256) keeps using
@@ -4083,20 +4157,132 @@ def _h3_install_turbo(push_log, download_fn=None, embedder_fn=None) -> dict:
                     "embedder_only": True, "dir": str(target)}
         return {"ok": True, "started": False, "already_installed": True,
                 "dir": str(target)}
+    if build_v10:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            free_gb = shutil.disk_usage(target).free / 1e9
+        except OSError:
+            free_gb = None
+        if free_gb is not None and free_gb < H3_TURBO_V10_DISK_NEED_GB:
+            return {"ok": False,
+                    "error": f"Turbo needs about {H3_TURBO_V10_DISK_NEED_GB:g} GB free "
+                             f"to prepare its adapter (1.4 GB download, 2 GB when "
+                             f"ready). This disk has {free_gb:.1f} GB free."}
     with _h3_turbo_dl_lock:
-        if _h3_turbo_dl_state.get("status") == "downloading":
+        if _h3_turbo_dl_state.get("status") in ("downloading", "building"):
             return {"ok": False,
                     "error": "a Turbo adapter download is already active"}
         _h3_turbo_dl_state.clear()
-        _h3_turbo_dl_state.update(status="downloading", mb=0,
-                                  total_mb=_h3_turbo_asset()['bytes'] // (1 << 20),
-                                  error=None)
+        _h3_turbo_dl_state.update(
+            status="downloading", mb=0,
+            total_mb=(H3_TURBO_SOURCE_BYTES if build_v10
+                      else _h3_turbo_asset()['bytes']) // (1 << 20),
+            error=None)
+    if build_v10:
+        threading.Thread(target=download_fn or _h3_turbo_build_v10_bg,
+                         args=(target, push_log), daemon=True,
+                         name="h3-turbo-v10-build").start()
+        return {"ok": True, "started": True, "dir": str(target),
+                "source": H3_TURBO_SOURCE_URL, "sha256": H3_TURBO_ASSET_SHA256,
+                "bytes": H3_TURBO_SOURCE_BYTES}
     fn = download_fn or _h3_turbo_download_bg
     threading.Thread(target=fn, args=(target, push_log), daemon=True,
                      name="h3-turbo-download").start()
     return {"ok": True, "started": True, "dir": str(target),
             "asset": _h3_turbo_asset()['url'], "sha256": _h3_turbo_asset()['sha256'],
             "bytes": _h3_turbo_asset()['bytes']}
+
+
+# ---- Speed adapters fetched on FIRST USE (smaller installs) -----------------
+# Until this change install_h3.js built both LightX2V adapters during the main
+# H3 install: Turbo v1.0 and v1.3 (Best at High), 1.38 GB downloaded / 1.96 GB
+# kept EACH, best-effort, whether or not the user ever picked those speeds. The
+# Mac app's own H3 install never fetched them at all. Now neither install does:
+# the first render that needs one starts the SAME one-at-a-time fetch the
+# Speed row / Turbo routes use (_h3_install_turbo(build_v10=True) runs the
+# installer's own fetch_h3_turbo.py, _h3_install_v13 runs fetch_h3_v13.py, so
+# the bytes are unchanged), waits for it with a progress line in the job log,
+# and then renders with the adapter. A failed fetch renders on the shape's own
+# sampler and says so in the log, never silently. Stop ends the wait, not the
+# download, which carries on in the background and is there for the next job.
+H3_FIRST_USE_POLL_S = 1.0
+H3_FIRST_USE_LOG_EVERY_S = 10.0
+
+
+def _first_use_download_gb(cid: str, fallback_bytes: int) -> float:
+    """A first-use part's download size, from install_components.json (the
+    one manifest every size line reads); the pinned constant if it cannot be
+    read, so a size line never stops a render."""
+    try:
+        import install_components
+        return int(install_components.component(cid)["download_bytes"]) / 1e9
+    except Exception:  # noqa: BLE001
+        return fallback_bytes / 1e9
+
+
+def h3_speed_adapter_first_use(kind: str) -> bool:
+    """Whether a missing Turbo ("turbo") / v1.3 ("v13") adapter can be fetched
+    by the render that asks for it: H3 is complete and its runner takes the
+    adapter. make_job keeps the speed on the job only then."""
+    try:
+        if h3_paths()["missing"]:
+            return False
+        return bool(h3_supports_lora() if kind == "turbo" else h3_supports_v13())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _h3_fetch_adapter_for_render(job: dict | None, push_log, kind: str,
+                                 start_fn=None) -> tuple[bool, str]:
+    """Fetch a speed adapter the render needs and wait for it.
+
+    kind "turbo" | "v13". Returns (True, "") once the adapter resolves, or
+    (False, reason). JobCancelled propagates (the download keeps going)."""
+    if kind == "turbo":
+        label = "the Turbo speed adapter"
+        gb = _first_use_download_gb("h3_turbo_v10", H3_TURBO_SOURCE_BYTES)
+        state, lock = _h3_turbo_dl_state, _h3_turbo_dl_lock
+        ready = lambda: bool(h3_turbo_paths()["files_ok"])  # noqa: E731
+        start = start_fn or (lambda: _h3_install_turbo(push_log, build_v10=True))
+    elif kind == "v13":
+        label = f"the {H3_V13_NAME} speed adapter"
+        gb = _first_use_download_gb("h3_turbo_v13", H3_V13_SOURCE_BYTES)
+        state, lock = _h3_v13_dl_state, _h3_v13_dl_lock
+        ready = lambda: bool(h3_v13_paths()["files_ok"])  # noqa: E731
+        start = start_fn or (lambda: _h3_install_v13(push_log))
+    else:
+        raise ValueError(f"unknown speed adapter {kind!r}")
+    if ready():
+        return True, ""
+    push_log(f"[h3] Downloading {label} ({gb:.1f} GB, one time) - this render "
+             f"uses it as soon as it is ready…")
+    res = start() or {}
+    if not res.get("ok") and "already active" not in str(res.get("error", "")):
+        return False, str(res.get("error") or "the download could not start")
+    if res.get("ok") and not res.get("started") and ready():
+        return True, ""
+    last = 0.0
+    while True:
+        _raise_if_cancelled(job, "the H3 render")
+        with lock:
+            st = dict(state)
+        status = st.get("status")
+        if status not in ("downloading", "building"):
+            if ready():
+                push_log(f"[h3] {label[0].upper() + label[1:]} is ready.")
+                return True, ""
+            if status == "error":
+                return False, str(st.get("error") or "the download failed")
+            return False, "the download ended without the adapter on disk"
+        now = time.monotonic()
+        if now - last >= H3_FIRST_USE_LOG_EVERY_S:
+            last = now
+            if status == "building":
+                push_log(f"[h3] Preparing {label} on this Mac (no download)…")
+            else:
+                push_log(f"[h3] Downloading {label}: {int(st.get('mb') or 0)} / "
+                         f"{int(st.get('total_mb') or 0)} MB")
+        time.sleep(H3_FIRST_USE_POLL_S)
 
 
 # Compatibility taxonomy for LoRAs across the panel's two render lanes
@@ -5211,6 +5397,8 @@ from version_check import (  # noqa: E402,F401  (re-exported on purpose)
 # Wired HERE rather than in the route-module loop near the bottom: the capture
 # below runs at import and goes through P.
 _version_check.P = sys.modules[__name__]
+import version_rollback as _version_rollback  # noqa: E402  (Settings > Updates: earlier releases)
+_version_rollback.P = sys.modules[__name__]
 
 _capture_boot_head()      # AT IMPORT — before anything can serve a request
 
@@ -5936,12 +6124,136 @@ def job_needs_ltx_base(params: dict | None) -> bool:
     return eng not in _NO_LTX_BASE_ENGINES
 
 
+def image_model_refusal(params: dict | None) -> dict | None:
+    """The same gate for pictures on the starter model (Quick pictures,
+    FLUX.2 [klein]): not on this Mac means not queued, with the size and a
+    one-click download. Before this a picture job fetched 4.6 GB by itself
+    inside the render, also after the person had removed the model."""
+    p = params or {}
+    if str(p.get("mode") or "").strip().lower() != "image":
+        return None
+    try:
+        choices = _routes_models.model_choices
+        me = sys.modules[__name__]
+        cfg = _build_image_engine_config(str(p.get("engine_override") or "auto"), p)
+        if (getattr(cfg, "kind", "") not in ("mflux", "flux3")
+                or str(getattr(cfg, "mflux_model", "")) != choices._flux2_repo_id(me)):
+            return other_image_model_refusal(cfg, p)
+        if choices._flux2_installed(me):
+            return None
+        left = int(choices._flux2_left(me))
+        if left <= 0:
+            return None          # the files are here (an older layout): render as before
+        downloading = bool(choices._flux2_status().get("active"))
+    except Exception:                                              # noqa: BLE001
+        return None              # never block a picture on this check failing
+    size = f"{left / 1e9:.1f} GB"
+    error = ("Quick pictures is still downloading. Generate again when it finishes." if downloading
+             else f"Quick pictures is not downloaded yet. Download it ({size}), then generate again.")
+    return {"error": error, "code": "pack_missing", "what": "image_model", "model": "flux2",
+            "bytes": left, "size": size, "downloading": downloading,
+            "action": {"label": f"Download ({size})", "open": "models", "api": "POST /models/choices"}}
+
+
+# Picture models other than the starter that a render would fetch from Hugging Face by
+# itself. The sizes are the same estimates the Images status pill shows; catalog repos
+# (FLUX 3 [klein]) are measured exactly. A model that is not listed still gets the offer,
+# without a number.
+IMAGE_DOWNLOAD_EST_GB = {
+    "Qwen/Qwen-Image-Edit-2511": 24.0,
+    "cocktailpeanut/ideogram-4-fp8": 28.0,
+    "ideogram-ai/ideogram-4-fp8": 28.0,
+}
+
+
+def _image_snapshot_has_weights(snap) -> bool:
+    """A Hugging Face snapshot that can really load: at least one weight file, no
+    link pointing at a missing blob, and every shard its *.safetensors.index.json
+    names. A snapshot of config files only (a cut first download) is not a model."""
+    if snap is None:
+        return False
+    try:
+        snap = Path(snap)
+        weights = 0
+        for f in snap.rglob("*"):
+            if f.is_symlink() and not f.exists():
+                return False                       # dangling: its blob never arrived
+            if f.name.endswith(".safetensors") and f.is_file() and f.stat().st_size > 0:
+                weights += 1
+            elif f.name.endswith(".safetensors.index.json"):
+                shards = set((json.loads(f.read_text(encoding="utf-8")).get("weight_map") or {}).values())
+                if any(not (f.parent / sh).is_file() for sh in shards):
+                    return False
+        return weights > 0
+    except (OSError, ValueError):
+        return False
+
+
+def _image_repo_left(repo: str) -> tuple[bool, int | None]:
+    """(on this Mac, bytes still to fetch or None when unknown) for a picture model's repo."""
+    choices = _routes_models.model_choices
+    from scripts import hf_source                                  # noqa: PLC0415
+    if hf_source.catalog_repo(repo):
+        hub = choices._flux2_hub_root(sys.modules[__name__])
+        if hf_source.hub_installed(repo, hub):       # complete AND refs/main usable
+            return True, 0
+        return False, int(hf_source.hub_remaining_bytes(repo, hub))
+    if repo in (IDEOGRAM_REPO_OFFICIAL, IDEOGRAM_REPO_UNGATED):
+        here = _ideogram_any_cached()
+    else:
+        here = _image_snapshot_has_weights(_repo_hf_cache_dir(repo))
+    if here and agent_image_engine.hf_repo_partial_download(repo):
+        here = False
+    if here:
+        return True, 0
+    est = IMAGE_DOWNLOAD_EST_GB.get(repo)
+    return False, (int(est * 1e9) if est else None)
+
+
+def other_image_model_refusal(cfg, p: dict) -> dict | None:
+    """A picture on a model that is not on this Mac is an offer, not a silent download
+    inside the render: the person sees the size and says yes first (download_ok=1 on the
+    re-submit, then the render fetches it as before). Never blocks on a failed check."""
+    if getattr(cfg, "kind", "") == "h3image":
+        return h3image_small_edit_refusal(cfg, p)
+    if getattr(cfg, "kind", "") not in ("mflux", "flux3"):
+        return None
+    if str(p.get("download_ok") or "").strip().lower() in ("1", "true", "yes"):
+        return None
+    repo = str(getattr(cfg, "mflux_model", "") or "").strip()
+    if repo.count("/") != 1 or repo.startswith(("/", "~", ".")) or Path(repo).expanduser().exists():
+        return None              # a local folder or a built-in short name: nothing to fetch here
+    try:
+        here, left = _image_repo_left(repo)
+    except Exception:                                              # noqa: BLE001
+        return None
+    if here:
+        return None
+    if str(getattr(cfg, "kind", "")) == "flux3":
+        name = "FLUX 3 [klein]"
+    else:
+        name = {"Qwen/Qwen-Image-Edit-2511": "Qwen Image Edit",
+                IDEOGRAM_REPO_UNGATED: "Ideogram 4", IDEOGRAM_REPO_OFFICIAL: "Ideogram 4"}.get(repo, repo.split("/")[-1])
+    size = f"{left / 1e9:.1f} GB" if left else ""
+    if size:
+        error = (f"{name} is not on this Mac yet. It needs a {size} download first; "
+                 f"the picture is made as soon as it finishes.")
+        label = f"Download ({size}) and make it"
+    else:
+        error = (f"{name} is not on this Mac yet. It needs a large download first; "
+                 f"the picture is made as soon as it finishes.")
+        label = "Download and make it"
+    return {"error": error, "code": "pack_missing", "what": "image_model", "model": repo,
+            "name": name, "bytes": left or 0, "size": size, "downloading": False,
+            "consent": True, "action": {"label": label, "resubmit": "download_ok=1"}}
+
+
 def base_models_refusal(params: dict | None) -> dict | None:
     """The submit gate: None, or the 400 body for a video job queued while the
     base video model is not on this Mac. The page's Generate button has refused
     this since VC-10; the queue API accepted it."""
     if not job_needs_ltx_base(params):
-        return None
+        return image_model_refusal(params)
     missing = base_missing()
     if not missing:
         return None
@@ -7878,6 +8190,35 @@ def _resolve_hf() -> Path | None:
 
 HF_BIN = _resolve_hf()
 
+
+def hf_command() -> list[str]:
+    """How to start the `hf` tool. Normally the tool itself. When its first
+    lines name a Python that is gone (the Mac app copies the tools folder on
+    an update and an older app left the old folder's path inside, ticket
+    ZV43XMXP: the folder was later deleted and every `hf download` died with
+    "No such file" and no visible error), run it with the Python that sits
+    beside it instead. The script is plain Python either way."""
+    if HF_BIN is None:
+        return []
+    try:
+        with open(HF_BIN, "rb") as fh:
+            head = fh.read(600).decode("utf-8", "replace")
+        first = head.splitlines()[:2]
+        named = ""
+        if first and first[0].startswith("#!") and first[0].strip() != "#!/bin/sh":
+            named = first[0][2:].strip().split(" ")[0]
+        elif len(first) > 1 and first[1].startswith("'''exec'"):
+            m = re.search(r"exec' ['\"]?(/.*?/bin/python[0-9.]*)['\"]? \"\$0\"", first[1])
+            named = m.group(1) if m else ""
+        if named and not Path(named).exists():
+            for name in ("python3.11", "python3", "python"):
+                beside = Path(HF_BIN).parent / name
+                if beside.exists():
+                    return [str(beside), str(HF_BIN)]
+    except OSError:
+        pass
+    return [str(HF_BIN)]
+
 # Single global download slot — concurrent hf downloads compete for bandwidth
 # anyway, and serializing them keeps the log readable. State protected by
 # DOWNLOAD_LOCK; UI polls via /status to render progress.
@@ -7991,7 +8332,7 @@ def _download_thread(repo: dict, only_files: list[str] | None = None) -> str:
                  f"{mirror.get('tag')} — sharded, sha256-verified, resumable")
     else:
         dl_tag = "hf"
-        cmd = [str(HF_BIN), "download", repo_id, "--local-dir", str(target)]
+        cmd = [*hf_command(), "download", repo_id, "--local-dir", str(target)]
         # Y1.024 - apply --include filter when the repo entry declares one.
         # Without it `hf download` grabs every file in the upstream repo.
         # dgrauet's LTX repos host duplicate transformer variants (-distilled,
@@ -8034,8 +8375,12 @@ def _download_thread(repo: dict, only_files: list[str] | None = None) -> str:
 
     failure_lines = []
     served_by: dict = {}          # fetcher's "[fetch] sources" line: kind -> file count
+    dl_slot = "pack:" + str(repo.get("key") or repo_id)
+    dl_started = False            # download_step "started" once the fetcher really runs
+    dl_next_look = time.time() + DL_STEP_POLL_S
     with DOWNLOAD_LOCK:
         DOWNLOAD["error"] = ""
+        DOWNLOAD["failed_key"] = None
     max_attempts = 3
     backoff_sec = 5
     # 4.20: what happened, for the background fetcher: "ok" | "cancelled" |
@@ -8072,6 +8417,16 @@ def _download_thread(repo: dict, only_files: list[str] | None = None) -> str:
                 push(f"[{dl_tag}] {dl_label} cancelled.")
                 outcome = "cancelled"
                 break
+            if not dl_started:
+                # After the spawn, not before: the event's first send reads the
+                # machine class (a sysctl), and nothing may run ahead of the fetcher.
+                dl_started = True
+                try:
+                    _prog = model_download_progress(repo)
+                except Exception:                                  # noqa: BLE001
+                    _prog = {"bytes_done": 0, "bytes_total": float(repo.get("size_gb") or 0) * 1e9}
+                DL_STEPS.start(dl_slot, _dl_step_pack(repo.get("key")), _prog["bytes_total"],
+                               _prog["bytes_done"], repair=bool(only))
             # Stream every line. hf emits a tqdm progress bar with carriage
             # returns; we split on \r as well as \n so progress updates show
             # up live in the panel log instead of being buffered until done.
@@ -8090,6 +8445,14 @@ def _download_thread(repo: dict, only_files: list[str] | None = None) -> str:
                         with DOWNLOAD_LOCK:
                             DOWNLOAD["last_line"] = line[:200]
                         push(f"[{dl_tag}:{repo['key']}] {line[:300]}")
+                        if time.time() >= dl_next_look:
+                            dl_next_look = time.time() + DL_STEP_POLL_S
+                            try:
+                                _prog = model_download_progress(repo)
+                                DL_STEPS.progress(dl_slot, _dl_events.percent_of(
+                                    _prog["bytes_done"], _prog["bytes_total"]))
+                            except Exception:                      # noqa: BLE001
+                                pass
                 else:
                     buf += ch
             if buf.strip():
@@ -8142,9 +8505,13 @@ def _download_thread(repo: dict, only_files: list[str] | None = None) -> str:
     finally:
         if is_release_mirror and outcome in ("ok", "failed"):
             _analytics_model_download(str(repo.get("key") or ""), outcome, served_by)
+        DL_STEPS.finish(dl_slot, outcome)
         with DOWNLOAD_LOCK:
             if outcome == "failed":
                 DOWNLOAD["error"] = model_download_failure_message(" ".join(failure_lines))
+                DOWNLOAD["failed_key"] = repo.get("key")
+            elif outcome == "ok":
+                DOWNLOAD["failed_key"] = None
             DOWNLOAD["active"] = False
             DOWNLOAD["key"] = None
             DOWNLOAD["repo_id"] = None
@@ -8213,6 +8580,30 @@ def _analytics_model_download(key: str, outcome: str, served: dict) -> None:
         })
     except Exception:
         pass
+
+
+# ---- download_step (29 Nov 2026): started / 25-50-75% / finished / failed / gave up ----
+# model_download above says only how a pack download ENDED. The churn study (28 Nov) found
+# 302 good Macs that waited ~44 minutes on the ready screen and left: a quit mid-download
+# sent nothing. download_events.py keeps the in-flight lanes in state/download_inflight.json
+# and reports a quit as gave_up(how=quit) on the next start (DL_STEPS.sweep() at boot).
+DL_STEPS = _dl_events.DownloadSteps(lambda: STATE_DIR, lambda e, props: _analytics_capture(e, props))
+#: Fixed `pack` words for the lanes that are not a required_files.json pack.
+DL_STEP_PACKS = ("h3", "music", "voice", "flux2")
+#: Seconds between progress looks inside a download's output loop (each look stats files).
+DL_STEP_POLL_S = 5.0
+
+
+def _dl_step_pack(key: str) -> str:
+    """The closed `pack` word: a registry key, one of DL_STEP_PACKS, else "other"."""
+    key = str(key or "")
+    if key in DL_STEP_PACKS:
+        return key
+    try:
+        known = {str(r.get("key")) for r in (_load_required_files().get("repos") or [])}
+    except Exception:                                              # noqa: BLE001
+        known = set()
+    return key if key in known else "other"
 
 
 def model_download_failure_message(detail: str) -> str:
@@ -8384,10 +8775,23 @@ def video_set_repos() -> list[dict]:
     return [r for r in (_deferred_repo(k) for k in keys) if r is not None]
 
 
+def hf_hub_cache_dir() -> Path:
+    """The Hugging Face cache folder used by image models (FLUX.2 [klein], FLUX 3)."""
+    return agent_image_engine._hf_hub_root()
+
+
 def app_models_rescue_due(st: dict | None = None) -> bool:
     """True when the Mac app's own model download failed and left the video
-    set missing, with nothing downloading it now."""
+    set missing, with nothing downloading it now. Never auto-downloads while
+    the first-run model chooser owns downloads unless the user explicitly picked LTX."""
     if not _dist.is_mac_app():
+        return False
+    if (STATE_DIR / "model_choice_pending.json").is_file():
+        choice = _routes_models.model_choices.read(sys.modules[__name__])
+        if not choice.get("decided") or "ltx" not in (choice.get("selected") or []):
+            return False
+    # Removed on purpose in Manage models: never fetched again by itself.
+    if _routes_models.model_choices.user_removed(sys.modules[__name__], "ltx"):
         return False
     st = st if st is not None else app_models_state()
     if not st or st.get("state") != "failed" or st.get("locked") or st.get("active"):
@@ -9492,6 +9896,41 @@ def _detect_tier() -> str:
     return _ram_tier_for_gb(SYSTEM_RAM_GB)
 
 
+# L282 (29 Nov 2026): on a 24 GB Mac, LTX Standard text-to-video and picture-to-video clips of up to
+# 5 seconds (121 model frames) in a wide or tall shape render at up to 1024 px (1024x576) instead of
+# 768. That is exactly what was measured: a 24 GB Mac already runs the block-streamed path
+# (LOW_RAM_STREAM_RAM_GB), where 1024x576 peaks at 9.4 GB against 7.3 GB at 768x448 (worst of text
+# and picture to video, lab M4 Max under the 24 GB small-Mac settings, lab L282), about 6.6 GB
+# under what macOS lets the GPU use there, at about 1.8x the render time. Everything else keeps
+# the tier's 768 (the tier row, CAPABILITIES["base"], is unchanged): Quick and Balanced (so the
+# default stays as fast as the times measured on real 24 GB Macs), square shapes, longer clips,
+# and every other mode that reads tier_max_dim (A2V, Extend, storyboard, upscale...). 16 and 18 GB
+# Macs keep 768 (only ~1.3 GB of headroom at 1024); 32 and 36 GB Macs render resident, where
+# 1024 peaks at 24 GB, so they keep 768 until a real-Mac run proves streaming there.
+BASE_CANVAS_24GB = 1024
+_LIFT_MAX_PIXELS = 1024 * 576
+_LIFT_MAX_FRAMES = 121
+
+
+def ltx_standard_lift_on() -> bool:
+    """True on a 24 GB Mac of the base tier (the only Macs the L282 lift is for)."""
+    return SYSTEM_TIER == "base" and 24 <= float(SYSTEM_RAM_GB or 0) <= LOW_RAM_STREAM_RAM_GB
+
+
+def ltx_job_canvas_cap(kind: str, quality, width: int, height: int, model_frames=None) -> int:
+    """The long-side cap for one T2V/I2V job: the tier's (tier_max_dim), lifted to 1024 for a
+    24 GB Mac's Standard clips that match what L282 measured (see BASE_CANVAS_24GB)."""
+    # SYSTEM_CAPS directly, not tier_max_dim(): this runs at import, while the quality table is
+    # built, long before tier_max_dim is defined (a base-tier Mac crashed at start without it).
+    cap = int(SYSTEM_CAPS.get(f"{kind}_max_dim", 0) or 0)
+    if (cap and kind in ("t2v", "i2v") and str(quality or "") == "standard" and ltx_standard_lift_on()
+            and (model_frames is None or int(model_frames) <= _LIFT_MAX_FRAMES)):
+        w, h = ltx_fit_canvas(int(width), int(height), BASE_CANVAS_24GB)
+        if w * h <= _LIFT_MAX_PIXELS:
+            return BASE_CANVAS_24GB
+    return cap
+
+
 SYSTEM_TIER = _detect_tier()
 SYSTEM_CAPS = CAPABILITIES[SYSTEM_TIER]
 TRAIN_PROFILE = _select_train_profile(SYSTEM_RAM_GB, SYSTEM_TIER)
@@ -9561,7 +10000,11 @@ def _select_generation_profile(total_ram_gb: float, tier_key: str) -> dict:
             "ram_gb": round(float(total_ram_gb or 0), 1),
             "tier": tier_key,
             "compact": True,
-            "max_dim": 1024,
+            # 0 = no resolution cap. Lifted 28 Nov 2026 (card #1346): the 1024 cap
+            # came from a swap thrash on LONG native 24 fps clips, which
+            # auto_temporal_after_frames below still guards; the 16 Aug 2026
+            # 48 GB report ran the full size with no swap or slowdown.
+            "max_dim": 0,
             "auto_temporal_after_frames": 241,
             "warn_loras": 6,
             "note": (
@@ -9661,8 +10104,16 @@ H3_MIN_RAM_GB_LOWMEM = 16.0
 H3_MAC_RUNNER_BEHIND = ("Phosphene brings the Hailuo H3 runner up to date by itself a moment "
                         "after it opens; quit and reopen Phosphene if this stays.")
 #: Where a Mac-app user gets Hailuo H3 (5.0.9: the download card).
+#: Its size is filled in from the size manifest when it is said (h3_mac_get), never typed.
 H3_MAC_GET = ("Download it from its card: click Hailuo H3 in the engine switcher "
-              "(about 75 GB, once).")
+              "(about {gb} GB, once).")
+
+
+def h3_mac_get() -> str:
+    try:
+        return H3_MAC_GET.format(gb=f"{h3_video_download_gb():.0f}")
+    except Exception:                                              # noqa: BLE001
+        return H3_MAC_GET.replace(" (about {gb} GB, once)", "")
 
 
 def h3_q8_floor_gb() -> float:
@@ -11045,12 +11496,17 @@ def fleet_estimate_range(engine: str, mode: str, tier: str, frames,
                      if _ram_tier_for_gb(r) == ram_tier]
     exact2 = [(c, v) for f, c, v in any_chip_tier if f == frames_f]
     if exact2:
-        adjusted = [{**v, "p25_sec": v["p25_sec"] * _fleet_chip_adjust_ratio(engine, c, chip),
-                    "p50_sec": v["p50_sec"] * _fleet_chip_adjust_ratio(engine, c, chip),
-                    "p75_sec": v["p75_sec"] * _fleet_chip_adjust_ratio(engine, c, chip)}
-                   for c, v in exact2]
+        adjusted = []
+        for c, v in exact2:
+            p25, p50, p75 = _fleet_cell_seconds(v)
+            ratio = _fleet_chip_adjust_ratio(engine, c, chip)
+            adjusted.append({"p25_sec": p25 * ratio, "p50_sec": p50 * ratio,
+                             "p75_sec": p75 * ratio, "n": int(v["n"])})
         combined = _combine_fleet_cells(adjusted)
-        return {**_minutes(combined), "source": "ram_tier",
+        return {"p25_min": round(combined["p25_sec"] / 60.0, 2),
+                "p50_min": round(combined["p50_sec"] / 60.0, 2),
+                "p75_min": round(combined["p75_sec"] / 60.0, 2),
+                "n": int(combined["n"]), "source": "ram_tier",
                 "basis": f"based on {combined['n']} renders on Macs with similar memory"}
     if any_chip_tier:
         found_frames, found_chip, hit = min(any_chip_tier, key=lambda t: abs(t[0] - frames_f))
@@ -12498,7 +12954,65 @@ def _build_h3_tiers() -> dict[str, dict]:
                 fleet_fast = fleet_calibrated_range("h3", "t2v", key, frames, speed="fast")
                 if fleet_fast:
                     tiers[key]["fleet_range_fast"] = fleet_fast
+            _reconcile_h3_fleet_ranges(tiers[key])
     return tiers
+
+
+_FLEET_SOURCE_RANK = {"cell": 0, "cell_scaled": 1, "chip_ram_tier": 2,
+                      "chip_ram_tier_scaled": 3, "chip": 4, "ram_tier": 5,
+                      "ram_tier_scaled": 6, "model": 7}
+
+
+def _reconcile_h3_fleet_ranges(cell: dict) -> None:
+    """Keep H3 Fast / v1.3 / Best fleet estimates consistent on this Mac."""
+    if cell.get("fast_hd") or cell.get("tristep_min") is None:
+        return
+    hw = _h3_speed_factor(int(cell.get("chain_windows") or 1))
+    if hw < 0.75 or hw > 1.35:
+        for k in ("fleet_range", "fleet_range_fast", "fleet_range_v13"):
+            if (cell.get(k) or {}).get("source") == "model":
+                cell.pop(k, None)
+    elif cell.get("fleet_range") and cell.get("fleet_range_fast"):
+        for k, other in (("fleet_range", "fleet_range_fast"), ("fleet_range_fast", "fleet_range")):
+            if cell[k].get("source") == "model" and cell[other].get("source") != "model":
+                cell.pop(k, None)
+                break
+
+    def _bad(fk, f_min, f_eta, bk, b_min, b_eta, distinct):
+        ff, fb = cell.get(fk), cell.get(bk)
+        if not ff and not fb:
+            return False
+        f_mid, b_mid = (ff["p50_min"] if ff else f_min), (fb["p50_min"] if fb else b_min)
+        f_str = (ff["eta_range"] if ff else str(f_eta or "")).lstrip("~")
+        b_str = (fb["eta_range"] if fb else str(b_eta or "")).lstrip("~")
+        return f_mid >= b_mid or bool(ff and fb and ff["p75_min"] > fb["p75_min"]) or bool(distinct and f_str == b_str)
+
+    def _fix(fk, f_min, f_eta, bk, b_min, b_eta):
+        distinct = f_min < b_min and f_eta != b_eta
+        if not _bad(fk, f_min, f_eta, bk, b_min, b_eta, distinct):
+            return
+        ff, fb = cell.get(fk), cell.get(bk)
+        if not (ff and fb):
+            cell.pop(fk, None); cell.pop(bk, None); return
+        rf, rb = _FLEET_SOURCE_RANK.get(ff.get("source"), 9), _FLEET_SOURCE_RANK.get(fb.get("source"), 9)
+        if rf != rb:
+            first, second = (fk, bk) if rf > rb else (bk, fk)
+        else:
+            ef = abs(math.log(max(0.01, ff["p50_min"]) / max(0.01, f_min)))
+            eb = abs(math.log(max(0.01, fb["p50_min"]) / max(0.01, b_min)))
+            first, second = (fk, bk) if ef >= eb else (bk, fk)
+        cell.pop(first, None)
+        if _bad(fk, f_min, f_eta, bk, b_min, b_eta, distinct):
+            cell.pop(second, None)
+
+    tri_min, best_min = float(cell["tristep_min"]), float(cell["eta_min"])
+    pairs = [("fleet_range_fast", tri_min, cell.get("tristep_eta"), "fleet_range", best_min, cell.get("eta"))]
+    if cell.get("v13_min") is not None:
+        v13 = (float(cell["v13_min"]), cell.get("v13_eta"))
+        pairs += [("fleet_range_fast", tri_min, cell.get("tristep_eta"), "fleet_range_v13", *v13),
+                  ("fleet_range_v13", *v13, "fleet_range", best_min, cell.get("eta"))]
+    for p in pairs:
+        _fix(*p)
 
 
 H3_TIERS: dict[str, dict] = _build_h3_tiers()
@@ -13139,13 +13653,18 @@ def _ltx_qualities() -> dict[str, dict]:
     # below 48 GB (allows_q8=False), and every tier that DOES allow Q8 has no
     # t2v/i2v clamp at all (CAPABILITIES: standard/high/pro all carry
     # t2v_max_dim 0).
-    _t2v_cap = int(SYSTEM_CAPS.get("t2v_max_dim", 0))
+    _t2v_cap_mac = int(SYSTEM_CAPS.get("t2v_max_dim", 0))
     for q in out.values():
         q.setdefault("note", "")
         # The canvas this key's LTX_MEASURED_ETA rows were timed at, kept
         # before any clamp below (4.17 Codex EST-13): a clamped cell may only
         # SCALE from that measurement, never claim it.
         q["native_width"], q["native_height"] = q["width"], q["height"]
+        # L282 (30 Nov 2026): a 24 GB Mac's Standard chip shows 1024x576 (ltx_job_canvas_cap);
+        # Quick and Balanced keep 768, as measured on real 24 GB Macs.
+        _t2v_cap = _t2v_cap_mac
+        if _t2v_cap and q.get("pipeline") != "hq":
+            _t2v_cap = ltx_job_canvas_cap("t2v", q.get("key"), q["width"], q["height"])
         if (_t2v_cap and q.get("pipeline") != "hq"
                 and max(q["width"], q["height"]) > _t2v_cap):
             _cw, _ch = ltx_fit_canvas(q["width"], q["height"], _t2v_cap)
@@ -14441,7 +14960,7 @@ def h3_prompt_cache_dir() -> Path:
     return STATE_DIR / "h3_prompt_cache"
 
 
-def h3_prompt_cache_path(prompt: str, first_frame) -> Path | None:
+def h3_prompt_cache_path(prompt: str, first_frame, salt: str = "") -> Path | None:
     """Cache file for this (prompt, first frame), or None if it cannot be keyed.
 
     Returns None for an empty prompt: the chained shot-list path drives windows
@@ -14461,8 +14980,10 @@ def h3_prompt_cache_path(prompt: str, first_frame) -> Path | None:
             # An unreadable first frame is not a reason to fail the render; it
             # only means this key is the path alone, exactly like the runner's.
             pass
+    # `salt` (the small pack's adapter identity) is appended only when given, so every
+    # full-install key is the one it always was.
     digest = hashlib.sha256(
-        (prompt + "\x00" + ff_key).encode("utf-8")).hexdigest()[:32]
+        (prompt + "\x00" + ff_key + (("\x00" + salt) if salt else "")).encode("utf-8")).hexdigest()[:32]
     path = h3_prompt_cache_dir() / f"{digest}.npz"
     # A POISONED ENTRY WOULD BE PERMANENT. `np.savez_compressed` writes to the
     # destination directly, so a render stopped mid-write (the /stop button, a
@@ -14831,7 +15352,7 @@ def h3_env_repair_start() -> tuple[int, dict]:
         return 409, {"error": _dist.say(
             "Hailuo H3 is not installed here - install it "
             "from the Pinokio sidebar first.",
-            "Hailuo H3 isn't downloaded yet. " + H3_MAC_GET)}
+            "Hailuo H3 isn't downloaded yet. " + h3_mac_get())}
     if _h3_deps_running():
         return 409, {"error": "H3's packages are already being installed "
                               "(Install, Update or a repair) - this clears "
@@ -14914,9 +15435,9 @@ def _h3_env_repair_thread() -> None:
                     else "Hailuo H3 venv repaired - H3 renders can run"))
 
 
-def h3_paths() -> dict:
-    """Resolve every H3 component. Never raises — reports what's missing so
-    the UI can render an honest install card instead of a stack trace."""
+def _h3_full_paths() -> dict:
+    """Resolve every component of the FULL H3 install (the 28.2 GB text encoder + the
+    bf16 master or the validated Q8 build). Never raises. h3_paths() adds the small pack."""
     runner = H3_ROOT / "scripts" / "generate_staged.py"
     python = _h3_python()
     dit = compact_root = text_config = models_root = None
@@ -14994,7 +15515,7 @@ def h3_paths() -> dict:
         "python": python,
         "dit": dit,
         # bf16 master path stays canonical in `dit` (None when there is no
-        # master: a Linux Q8-only install); the render-time swap to the Q8
+        # master: a Q8-only install, Linux or a Mac that freed the space); the render-time swap to the Q8
         # pack happens in the dispatch via h3_dit_choice(), so /status can
         # always show BOTH what exists and what will be used.
         "compact_root": compact_root,
@@ -15009,6 +15530,43 @@ def h3_paths() -> dict:
         "weights_ok": weights_ok,
         "repairable": bool(weights_ok and not (runner_ok and venv_ok)),
     }
+
+
+def h3_paths() -> dict:
+    """Resolve every H3 component. Never raises — reports what's missing so
+    the UI can render an honest install card instead of a stack trace.
+
+    The full install's answer, unchanged, whenever its weights are here. A Mac holding
+    only the Hailuo H3 small pack (h3_small_pack_state: the Q6 video model, the text
+    adapter, the decoders and tokenizer, the LTX-2.5 Gemma; no 28.2 GB text encoder and
+    no Q8 build) is installed too: `pack` says which one the paths describe, `dit` is
+    None and `compact_root` is the folder of the decoders and tokenizer (it holds no
+    text encoder; h3_text_paths() checks the file itself)."""
+    full = _h3_full_paths()
+    full["pack"] = "full" if full["weights_ok"] else None
+    if full["weights_ok"]:
+        return full
+    try:
+        kind = h3_pack_choice()
+        small = h3_pack_state(kind) if kind in ("small", "q4") else None
+    except Exception:                                              # noqa: BLE001
+        return full
+    if not small or not small["ready"]:
+        return full
+    runner, python = full["runner"], full["python"]
+    missing: list[str] = []
+    if not full["runner_ok"]:
+        missing.append(f"runner {runner}")
+    if not full["venv_ok"]:
+        missing.append(f"venv python under {H3_ROOT / '.venv'}")
+    reason = ("ok" if not missing else "missing_venv" if not full["venv_ok"]
+              else "missing_runner")
+    return {**full,
+            "models_root": str(small["root"]), "dit": None,
+            "compact_root": Path(small["compact_root"]),
+            "text_config": Path(small["text_config"]),
+            "missing": missing, "reason": reason, "weights_ok": True,
+            "repairable": bool(missing), "pack": small.get("kind", "small")}
 
 
 def h3_available() -> bool:
@@ -15102,6 +15660,713 @@ def h3_dit_choice() -> tuple[str, Path | None]:
     return "bf16", None
 
 
+# ---- Hailuo H3 small pack (29 Nov 2026) --------------------------------------
+# Hailuo H3 on 16-48 GB Macs from a 23 GB download (29.7 GB without LTX-2.5): our prebuilt
+# Q6 video model plus a 459 MB text adapter that lets the LTX-2.5 text encoder (Gemma 4
+# 12B, already on most Macs) stand in for the 28.2 GB H3 text encoder. ONE config file
+# says where it is hosted and what it holds (scripts/pinokio/h3_small_pack.json). On disk,
+# beside the full install's folders under the H3 models root:
+#   h3-dit-q6/      the Q6 video model; `.small_pack_ok` is written by the fetcher only
+#                   after every file's sha256 matched
+#   h3-small-pack/  text-adapter/{adapter, token-0 sink} + LICENSE/NOTICE/MODIFICATIONS/README
+#   ddalcu-q8/      the decoders and the tokenizer (everything of h3_text but the encoder)
+# The engine pin does not move (it would break the Pro Faster-H3 contract): a Studio-side
+# launcher, scripts/h3_small/run.py, runs the pinned engine's runner with the encoder
+# swapped. The full install, on a Mac above ram_gb_max, renders exactly as before.
+H3_SMALL_PACK_CONFIG = ROOT / "scripts" / "pinokio" / "h3_small_pack.json"
+H3_SMALL_DIT_DIRNAME = "h3-dit-q6"
+H3_SMALL_PACK_DIRNAME = "h3-small-pack"
+H3_SMALL_MARKER = ".small_pack_ok"
+H3_SMALL_ADAPTER_REL = ("text-adapter", "h3_text_adapter_gemma4_ltx25.safetensors")
+H3_SMALL_SINK_REL = ("text-adapter", "qwen_token0_sink.npy")
+H3_SMALL_LAUNCHER = ROOT / "scripts" / "h3_small" / "run.py"
+H3_SMALL_PACKS = ("auto", "small", "q4", "full")
+#: Compact (30 Nov 2026): the same Q6 video model with today's H3 text encoder at 4-bit, in
+#: h3-small-pack/text-encoder-q4/ (scripts/pinokio/h3_small_pack.json "q4"). Read through the
+#: same launcher (scripts/h3_small/run.py --encoder-dir, bit-aware loader in lowbit.py), so the
+#: engine pin does not move. It reads pictures, chains and References itself: no 28.2 GB file.
+H3_Q4_ENCODER_REL = ("text-encoder-q4", "text_encoder.safetensors")
+H3_SMALL_PICTURES = ("text-only", "full-encoder")
+H3_TEXT_ENCODER_FILE = "text_encoder.safetensors"
+#: Measured peak of the small pack's text pass (Gemma 4 12B 4-bit + adapter), M4 Max, 29 Nov
+#: 2026: 6.9 GB in the build's report, 7.38 GB MLX peak in the Studio launcher's own encode
+#: check. The runner's admission prices the pass itself (scripts/h3_small/run.py); this is
+#: the number for any panel-side estimate.
+H3_SMALL_TEXT_PEAK_GB = 7.4
+#: Runner flags that hand the text encoder a picture (the runner's vision_images: keyframes,
+#: a chain's carried frame, References). The small pack reads only words; see the policy.
+H3_PICTURE_FLAGS = ("--first-frame", "--last-frame", "--keyframe", "--reference",
+                    "--extend-from", "--video-to-audio")
+
+
+def h3_small_pack_config() -> dict:
+    """scripts/pinokio/h3_small_pack.json, or {} when it cannot be read."""
+    try:
+        d = json.loads(H3_SMALL_PACK_CONFIG.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def h3_small_pictures_policy(cfg: dict | None = None) -> str:
+    """How a render with a picture reads its text on the small pack: "text-only" (words from
+    the adapter; the picture reaches the model through the video rows) or "full-encoder"
+    (the 28.2 GB H3 text encoder for that window, downloaded the first time). Unknown or
+    missing reads as full-encoder, the safe one."""
+    v = str((cfg if cfg is not None else h3_small_pack_config()).get("pictures") or "").strip()
+    return v if v in H3_SMALL_PICTURES else "full-encoder"
+
+
+def h3_small_image_pictures_policy(cfg: dict | None = None) -> str:
+    """The same choice for a MiniMax-H3-Image edit with reference pictures on the small pack
+    (h3_small_pack.json "image_pictures"). Missing or unknown reads as full-encoder: 5.0.98 switched
+    video to text-only after proving it there (start pictures, References, 10 s chains), not edits."""
+    v = str((cfg if cfg is not None else h3_small_pack_config()).get("image_pictures") or "").strip()
+    return v if v in H3_SMALL_PICTURES else "full-encoder"
+
+
+def _h3_small_gemma() -> tuple[Path | None, list[str]]:
+    """(folder, missing files) of the LTX-2.5 text encoder the small pack reads with."""
+    key = str((h3_small_pack_config().get("gemma") or {}).get("required_files_key")
+              or "gemma4_25")
+    repo = next((r for r in _repos() if r.get("key") == key), None)
+    if not repo:
+        return None, [key]
+    try:
+        return repo_dir(repo), list(_repo_missing(repo))
+    except Exception:                                              # noqa: BLE001
+        return None, list(repo.get("files") or [key])
+
+
+def h3_small_pack_state() -> dict:
+    """Where the small pack is and whether it can render. Never raises.
+
+    ready = the fetcher's `.small_pack_ok` + every shard the Q6 index names + the adapter
+    and sink + the decoders, tokenizer and text config (all of h3_text but the encoder)
+    + every Gemma file required_files.json lists under gemma4_25."""
+    cfg = h3_small_pack_config()
+    roots = _h3_model_roots()
+    root = next((r for r in roots if (r / H3_SMALL_DIT_DIRNAME).is_dir()), None) \
+        or next((r for r in roots if (r / H3_SMALL_PACK_DIRNAME).is_dir()), None) \
+        or roots[0]
+    dit = root / H3_SMALL_DIT_DIRNAME
+    pack = root / H3_SMALL_PACK_DIRNAME
+    adapter = pack.joinpath(*H3_SMALL_ADAPTER_REL)
+    sink = pack.joinpath(*H3_SMALL_SINK_REL)
+    compact = root / "ddalcu-q8"
+    text_config = root.joinpath("upstream-meta", *H3_TEXT_CONFIG_REL)
+    marker = (dit / H3_SMALL_MARKER).is_file()
+    missing: list[str] = []
+    if not marker:
+        missing.append(f"{H3_SMALL_DIT_DIRNAME}/{H3_SMALL_MARKER}")
+    if not _h3_q8_pack_complete(dit):
+        missing.append(f"{H3_SMALL_DIT_DIRNAME} (video model files)")
+    for f, label in ((adapter, "/".join(H3_SMALL_ADAPTER_REL)), (sink, "/".join(H3_SMALL_SINK_REL))):
+        if not _h3_real_file(f, 1):
+            missing.append(f"{H3_SMALL_PACK_DIRNAME}/{label}")
+    for f in ("video_vae.safetensors", "audio_vae.safetensors") + tuple(
+            x for x in H3_TEXT_FILES if x != H3_TEXT_ENCODER_FILE):
+        if not _h3_real_file(compact / f, 1):
+            missing.append(f"ddalcu-q8/{f}")
+    if not text_config.is_file():
+        missing.append("upstream-meta/" + "/".join(H3_TEXT_CONFIG_REL))
+    gemma_dir, gemma_missing = _h3_small_gemma()
+    missing += [f"LTX-2.5 text encoder: {f}" for f in gemma_missing]
+    encoder = compact / H3_TEXT_ENCODER_FILE
+    return {
+        "ready": not missing,
+        "installed": marker,
+        "root": root, "dit": dit, "pack": pack, "adapter": adapter, "sink": sink,
+        "compact_root": compact, "text_config": text_config,
+        "gemma_dir": gemma_dir, "gemma_ok": not gemma_missing,
+        "encoder": encoder if _h3_real_file(encoder, 1) else None,
+        "pictures": h3_small_pictures_policy(cfg),
+        "ram_gb_min": float(cfg.get("ram_gb_min") or 16),
+        "ram_gb_max": float(cfg.get("ram_gb_max") or 48),
+        "missing": missing,
+    }
+
+
+def h3_q4_pack_state() -> dict:
+    """Compact: where it is and whether it can render. Never raises. The same folders as the
+    small pack (h3_small_pack_state); ready = the Q6 marker and shards + the 4-bit encoder +
+    the decoders, tokenizer and text config. No adapter and no Gemma."""
+    st = h3_small_pack_state()
+    enc = Path(st["pack"]).joinpath(*H3_Q4_ENCODER_REL)
+    cfg = (h3_small_pack_config().get("q4") or {})
+    missing = [m for m in st["missing"]
+               if not m.startswith((f"{H3_SMALL_PACK_DIRNAME}/text-adapter", "LTX-2.5 text encoder:"))]
+    if not _h3_real_file(enc, 1):
+        missing.append(f"{H3_SMALL_PACK_DIRNAME}/" + "/".join(H3_Q4_ENCODER_REL))
+    top = cfg.get("ram_gb_max")
+    return {**st, "kind": "q4", "ready": not missing, "missing": missing,
+            "encoder_dir": enc.parent, "encoder": enc if _h3_real_file(enc, 1) else None,
+            "pictures": "encoder", "gemma_dir": None, "gemma_ok": True,
+            "ram_gb_min": float(cfg.get("ram_gb_min") or 16),
+            "ram_gb_max": float(top) if top else 1e9}
+
+
+def h3_pack_state(kind: str) -> dict:
+    """The state of one ready-made pack: "small" (Smallest) or "q4" (Compact)."""
+    if kind == "q4":
+        return h3_q4_pack_state()
+    st = h3_small_pack_state()
+    return {**st, "kind": "small"}
+
+
+def h3_pack_choice(ram_gb: float | None = None) -> str | None:
+    """Which H3 install renders on this Mac: "q4" (Compact), "small" (Smallest), "full" (today's
+    big install) or None (none is ready).
+
+    Setting `h3_pack` (auto | small | q4 | full, auto by default) wins when the install it names
+    is ready. AUTO: only one ready -> that one, at any RAM. Several ready: up to the small pack's
+    ram_gb_max (48 GB) Compact, then Smallest, then today's install (Compact keeps today's look
+    at a lower peak); above it today's install, then Compact, then Smallest. 0.5 GB of slack: a
+    48 GB Mac must not read as 48.0001."""
+    ram = float(SYSTEM_RAM_GB if ram_gb is None else ram_gb)
+    try:
+        small = h3_small_pack_state()
+    except Exception:                                              # noqa: BLE001
+        small = {"ready": False, "ram_gb_max": 48.0}
+    try:
+        q4_ok = bool(h3_q4_pack_state()["ready"])
+    except Exception:                                              # noqa: BLE001
+        q4_ok = False
+    full_ok = bool(_h3_full_paths()["weights_ok"])
+    ready = {"small": bool(small["ready"]), "q4": q4_ok, "full": full_ok}
+    pref = str(get_settings().get("h3_pack") or "auto").strip().lower()
+    if pref in ready and ready[pref]:
+        return pref
+    order = (("q4", "small", "full") if ram <= float(small.get("ram_gb_max") or 48) + 0.5
+             else ("full", "q4", "small"))
+    return next((k for k in order if ready[k]), None)
+
+
+def h3_cmd_has_pictures(cmd: list[str]) -> bool:
+    """Whether this runner argv hands the text encoder a picture: a first/last frame, a
+    timed keyframe, Face to keep / References, Extend, Add sound, or a chain (every window
+    after the first carries the previous window's last frame as its first frame)."""
+    for i, a in enumerate(cmd):
+        if a in H3_PICTURE_FLAGS or a.endswith(("h3_refs_run.py", "h3_voice_run.py")):
+            return True
+        if a == "--chain-windows" and i + 1 < len(cmd):
+            try:
+                if int(cmd[i + 1]) > 1:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def h3_text_encoder_bytes() -> int:
+    """The 28.2 GB H3 text encoder's own size: h3_text minus its small files (h3_text_tok),
+    from the size manifest."""
+    ic = _install_components()
+    try:
+        return int(ic.component("h3_text")["download_bytes"]) - int(
+            ic.component("h3_text_tok")["download_bytes"])
+    except Exception:                                              # noqa: BLE001
+        return 28_222_741_760   # scripts/pinokio/h3_app_fetch.py FILES, ddalcu-q8 row
+
+
+def h3_small_picture_refusal_message(gb: float | None = None) -> str:
+    gb = h3_text_encoder_bytes() / 1e9 if gb is None else gb
+    return (f"This clip uses a picture (a first frame, a reference, or a longer clip that "
+            f"carries its last frame forward). On the Hailuo H3 small pack a picture needs the "
+            f"full Hailuo H3 text encoder, a {gb:.1f} GB download, once. Download it, or make a "
+            f"5 s clip from text only.")
+
+
+def h3_small_launcher_args(small: dict) -> list[str]:
+    """The launcher and its options, ending in "--": what goes between the H3 interpreter and
+    the script it runs (the video runner here; MiniMax-H3-Image's runners in image_engine)."""
+    if small.get("kind") == "q4":
+        return [str(H3_SMALL_LAUNCHER), "--engine", str(H3_ROOT),
+                "--encoder-dir", str(small["encoder_dir"]), "--"]
+    return [str(H3_SMALL_LAUNCHER), "--engine", str(H3_ROOT),
+            "--gemma-dir", str(small["gemma_dir"]), "--adapter", str(small["adapter"]),
+            "--sink", str(small["sink"]), "--pictures", str(small["pictures"]), "--"]
+
+
+def h3_small_argv(cmd: list[str], python: str, small: dict, *, swap_dit: bool = True) -> list[str]:
+    """`cmd` (today's runner argv) run through the small pack's launcher: the interpreter
+    stays, the launcher and its options go in front of the script, `--dit` points at the Q6
+    model (not for References, whose own pack is the video model). Every other argument
+    is untouched, so admission, low memory, chains and the speed adapters behave as today."""
+    i = cmd.index(python)
+    out = cmd[:i + 1] + h3_small_launcher_args(small) + cmd[i + 1:]
+    if swap_dit and "--dit" in out:
+        out[out.index("--dit") + 1] = str(small["dit"])
+    return out
+
+
+def _h3_small_status() -> dict:
+    """/status.h3.small_pack: JSON-safe summary (no paths beyond the folder names), with the
+    Compact pack's own state under "q4"."""
+    try:
+        st = h3_small_pack_state()
+    except Exception:                                              # noqa: BLE001
+        return {"ready": False, "installed": False}
+    try:
+        q4 = h3_q4_pack_state()
+        q4s = {"ready": bool(q4["ready"]), "encoder": q4["encoder"] is not None,
+               "missing": list(q4["missing"])[:6]}
+    except Exception:                                              # noqa: BLE001
+        q4s = {"ready": False, "encoder": False, "missing": []}
+    return {"q4": q4s, "ready": bool(st["ready"]), "installed": bool(st["installed"]),
+            "gemma_ok": bool(st["gemma_ok"]), "encoder": st["encoder"] is not None,
+            "pictures": st["pictures"], "ram_gb_min": st["ram_gb_min"],
+            "ram_gb_max": st["ram_gb_max"], "missing": list(st["missing"])[:6],
+            "text_encoder_gb": round(h3_text_encoder_bytes() / 1e9, 1),
+            "text_peak_gb": H3_SMALL_TEXT_PEAK_GB}
+
+
+def h3_small_cache_salt(small: dict) -> str:
+    """Prompt-cache key part for the small pack: the adapter's identity (a new adapter is a
+    new key, so an old embedding is never read back)."""
+    try:
+        if small.get("kind") == "q4":
+            st = Path(small["encoder"]).stat()
+            return f"q4:{st.st_size}:{int(st.st_mtime)}"
+        st = Path(small["adapter"]).stat()
+        return f"small:{st.st_size}:{int(st.st_mtime)}"
+    except (OSError, KeyError, TypeError):
+        return "small"
+
+
+def h3_small_job_has_pictures(params: dict | None) -> bool:
+    """Submit-time guess of h3_cmd_has_pictures from the job's fields (the render re-checks
+    the real argv): Image / Keyframes / Extend / Add sound, Face to keep, References, or a
+    length that chains windows."""
+    p = params or {}
+    mode = str(p.get("mode") or "t2v").strip().lower()
+    if mode in ("i2v", "keyframe", "extend", "v2a"):
+        return True
+    if p.get("h3_refs") or (str(p.get("h3_reference") or "").strip() and mode in H3_REFERENCE_MODES):
+        return True
+    try:
+        if int(p.get("h3_chain_windows") or 0) > 1:
+            return True
+        key = (h3_compose_tier(p.get("h3_quality"), p.get("h3_length"))
+               or h3_resolve_tier(p.get("h3_tier")))
+        return bool(key and int(H3_TIERS[key].get("chain_windows") or 1) > 1)
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def h3_small_pictures_refusal(params: dict | None) -> dict | None:
+    """Submit-time refusal (/queue/add, /queue/batch): an H3 job with a picture on a Mac that
+    renders the small pack with the "full-encoder" policy and has no H3 text encoder. The
+    400 body names the size and carries the one-click download (POST /h3/text-encoder)."""
+    p = params or {}
+    if str(p.get("engine") or "ltx").strip().lower() != "h3":
+        return None
+    try:
+        if h3_pack_choice() != "small" or not h3_small_job_has_pictures(p):
+            return None
+        st = h3_small_pack_state()
+        if st["pictures"] != "full-encoder" or st["encoder"] is not None:
+            return None
+    except Exception:                                              # noqa: BLE001
+        return None
+    return h3_text_encoder_offer(h3_small_picture_refusal_message)
+
+
+def h3_text_encoder_offer(message, kind: str = "clip") -> dict:
+    """The 400 body that refuses a render needing the 28.2 GB H3 text encoder on a small-pack
+    Mac: the reason (`message(gb)`), the size, and the one-click download (POST
+    /h3/text-encoder, the same fetch for a video clip and a MiniMax-H3-Image edit). `kind`
+    ("clip" | "picture") only picks the offer card's title."""
+    left = h3_text_encoder_bytes()
+    size = f"{left / 1e9:.1f} GB"
+    dl = h3_text_encoder_dl_status()
+    downloading = dl.get("status") == "downloading"
+    error = ("The Hailuo H3 text encoder for pictures is still downloading. Generate again when "
+             "it finishes." if downloading else message(left / 1e9))
+    return {"error": error, "code": "pack_missing", "what": "h3_text_encoder", "kind": kind,
+            "bytes": left, "size": size, "downloading": downloading,
+            "action": {"label": f"Download it ({size})", "api": "POST /h3/text-encoder"}}
+
+
+_h3_text_dl_lock = threading.Lock()
+_h3_text_dl_state: dict = {}
+
+
+def h3_text_encoder_dl_status() -> dict:
+    return dict(_h3_text_dl_state)
+
+
+def h3_text_encoder_fetch_argv(root: Path) -> list[str]:
+    """The existing H3 fetcher, asked for h3_text: on a small-pack Mac every file of that
+    component but the 28.2 GB encoder is already here, so only the encoder downloads
+    (h3_app_fetch.py skips every finished file and resumes a .part)."""
+    return [sys.executable, "-u", "-c",
+            "import sys; from scripts.pinokio.h3_app_fetch import main; sys.exit(main())",
+            "--root", str(root), "--components", "h3_text"]
+
+
+def _h3_text_encoder_fetch_bg(argv: list[str], push_log, runner=None) -> None:
+    tail: list[str] = []
+    try:
+        proc = (runner or subprocess.Popen)(
+            argv, cwd=str(ROOT), env=_h3_v13_fetch_env(), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        for line in proc.stdout:
+            line = line.rstrip()
+            if not line or line.startswith("@@"):
+                continue
+            tail = (tail + [line])[-6:]
+            _h3_text_dl_state.update(step=line[:160])
+        rc = proc.wait()
+        if rc != 0:
+            reason = next((t for t in reversed(tail) if t.startswith("FATAL error:")), "")
+            raise RuntimeError(reason[len("FATAL error:"):].strip() if reason
+                               else (" | ".join(tail) or f"exit {rc}"))
+        _h3_text_dl_state.clear()
+        _h3_text_dl_state.update(status="done")
+        push_log("[h3] the Hailuo H3 text encoder for pictures is downloaded and ready")
+    except Exception as exc:                                       # noqa: BLE001
+        _h3_text_dl_state.clear()
+        _h3_text_dl_state.update(status="error", error=str(exc)[:400])
+        push_log(f"[h3] text encoder download failed: {exc}")
+    h3_status_invalidate()
+
+
+def h3_text_encoder_install(push_log, runner=None) -> tuple[int, dict]:
+    """POST /h3/text-encoder: fetch only ddalcu-q8/text_encoder.safetensors (the H3 licence
+    was accepted for the small pack; the route checks it again)."""
+    st = h3_small_pack_state()
+    if st["encoder"] is not None:
+        return 200, {"ok": True, "started": False, "already_installed": True}
+    with H3_APP_INSTALL_LOCK:
+        if H3_APP_INSTALL.get("active"):
+            return 409, {"ok": False, "error": "Hailuo H3 is downloading right now. The text "
+                                               "encoder can be fetched when it is done."}
+    with _h3_text_dl_lock:
+        if _h3_text_dl_state.get("status") == "downloading":
+            return 409, {"ok": False, "error": "The Hailuo H3 text encoder is already downloading."}
+        root = Path(st["root"])
+        # The fetcher's own layout rule puts files under <root>/models unless the folder
+        # is already a flat one; hand it the parent of a `models` folder so it lands
+        # where the small pack is.
+        fetch_root = root.parent if root.name == "models" else root
+        _h3_text_dl_state.clear()
+        _h3_text_dl_state.update(status="downloading", error=None,
+                                 bytes=h3_text_encoder_bytes())
+    argv = h3_text_encoder_fetch_argv(fetch_root)
+    threading.Thread(target=_h3_text_encoder_fetch_bg, args=(argv, push_log, runner),
+                     daemon=True, name="h3-text-encoder-fetch").start()
+    return 200, {"ok": True, "started": True, "bytes": h3_text_encoder_bytes()}
+
+
+# ---- Free the 41 GB source after the compact build (smaller installs, 17 Nov 2026) ----
+# The full-precision master has two jobs: building the compact engine, and the
+# explicit "Full (bf16)" choice. Every Mac renders the compact engine by default
+# (h3_dit_choice), so once it is built and validated the master is 41.4 GB the
+# user carries for nothing. The Studio OFFERS to remove it, once, never forces:
+#   * only with a validated pack beside it (_h3_q8_pack_validated: .built_ok is
+#     written by h3_build_q8.sh only after load_dit() passed in a fresh process),
+#     and only after a fresh integrity read of every shard (header + sizes);
+#   * never when Settings asks for the full engine, never during an H3 render or
+#     an H3 download, never for a symlink or a file another install also links
+#     (removing that name would free nothing: the space reads honestly as 0);
+#   * a receipt with the pack's SHA-256s goes into the pack first, so a later
+#     Repair can prove the pack is the one the source was retired against;
+#   * Install / Repair / Update / the Mac app's Resume then skip the source
+#     (h3_roots.sh h3_fetch_weights, h3_app_fetch.py selected()), and the
+#     explicit full engine is a separate download (h3_source_download_start).
+H3_SOURCE_RETIRE_FILE = "h3_source_retire.json"     # state: dismissed / retired / freed
+H3_SOURCE_RECEIPT = ".source_retired.json"          # inside the Q8 pack
+H3_SOURCE_SHA256 = "85f57a3a7a26def920999f4be786ebb91d0e677ddf327d1848b7724ca829d187"
+H3_SOURCE_RESERVE_BYTES = 15 * 10 ** 9              # free space kept after a re-download
+_H3_RETIRE_LOCK = threading.Lock()
+_H3_RETIRE: dict = {"state": "idle"}
+
+
+def _h3_retire_state() -> dict:
+    try:
+        d = json.loads((STATE_DIR / H3_SOURCE_RETIRE_FILE).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _h3_retire_record(**kw) -> None:
+    cur = _h3_retire_state()
+    cur.update(kw, updated_at=iso_now())
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(STATE_DIR / H3_SOURCE_RETIRE_FILE, json.dumps(cur, indent=2))
+    except OSError:
+        pass
+
+
+def _h3_read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _h3_free_bytes(path: Path) -> int:
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return 0
+
+
+def _h3_shard_intact(path: Path) -> str | None:
+    """None when a safetensors file's header parses and its tensors exactly fill
+    the file; else what is wrong. Reads the header only."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            n = int.from_bytes(f.read(8), "little")
+            if n <= 0 or n > 100 * 1024 * 1024 or 8 + n > size:
+                return f"{path.name}: unreadable header"
+            header = json.loads(f.read(n))
+    except (OSError, ValueError) as exc:
+        return f"{path.name}: {exc}"
+    ends = [v["data_offsets"][1] for k, v in header.items()
+            if k != "__metadata__" and isinstance(v, dict) and "data_offsets" in v]
+    if not ends or 8 + n + max(ends) != size:
+        return f"{path.name}: size does not match its header (truncated or damaged)"
+    return None
+
+
+def h3_q8_pack_check(pack: Path, digests: bool = False) -> dict:
+    """A fresh integrity read of the compact engine: config, quant recipe (8-bit),
+    `.built_ok`, the index, every shard's header against its size, and every
+    indexed tensor present in its shard. `digests` adds a SHA-256 per file
+    (about 20 GB read; seconds on an SSD)."""
+    errors: list[str] = []
+    files: dict = {}
+    if not _h3_q8_pack_validated(pack):
+        return {"ok": False, "errors": ["the compact engine is not complete and validated"], "files": {}}
+    try:
+        quant = json.loads((pack / "quant_config.json").read_text(encoding="utf-8"))
+        json.loads((pack / "config.json").read_text(encoding="utf-8"))
+        bits = (quant.get("quantization") or quant).get("bits", quant.get("bits"))
+        if bits is not None and int(bits) != 8:
+            errors.append(f"quant_config says {bits}-bit, not the 8-bit compact engine")
+        wmap = json.loads((pack / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"ok": False, "errors": [f"pack metadata unreadable: {exc}"], "files": {}}
+    by_shard: dict = {}
+    for key, shard in wmap.items():
+        by_shard.setdefault(shard, set()).add(key)
+    for shard, keys in sorted(by_shard.items()):
+        p = pack / shard
+        err = _h3_shard_intact(p)
+        if err:
+            errors.append(err)
+            continue
+        try:
+            with open(p, "rb") as f:
+                n = int.from_bytes(f.read(8), "little")
+                names = set(json.loads(f.read(n)))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{shard}: {exc}")
+            continue
+        missing = keys - names
+        if missing:
+            errors.append(f"{shard}: {len(missing)} indexed tensor(s) missing (e.g. {sorted(missing)[0]})")
+    if not errors and digests:
+        for name in ["config.json", "quant_config.json", "model.safetensors.index.json", *sorted(by_shard)]:
+            p = pack / name
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(16 * 1024 * 1024), b""):
+                    h.update(chunk)
+            files[name] = {"bytes": p.stat().st_size, "sha256": h.hexdigest()}
+    return {"ok": not errors, "errors": errors, "files": files}
+
+
+def h3_source_retire_status() -> dict:
+    """/status block: is the 41 GB source removable here, how much it frees, why not."""
+    st = _h3_retire_state()
+    with _H3_RETIRE_LOCK:
+        live = dict(_H3_RETIRE)
+    out = {"offer": False, "available": False, "bytes": 0, "reason": "",
+           "state": live.get("state", "idle"), "error": live.get("error"),
+           "freed_bytes": st.get("freed_bytes"), "retired_at": st.get("retired_at"),
+           "dismissed": bool(st.get("dismissed_at")),
+           "download": dict(_H3_SRC_DL)}
+    paths = h3_paths()
+    src = paths.get("dit")
+    pack = _h3_q8_dit_dir()
+    if src is None:
+        out["reason"] = "retired" if pack is not None and (pack / H3_SOURCE_RECEIPT).is_file() else "no_source"
+        out["source_bytes"] = H3_SOURCE_BYTES
+        return out
+    try:
+        lst = os.lstat(src)
+    except OSError:
+        out["reason"] = "no_source"
+        return out
+    pref = str(get_settings().get("h3_dit") or "auto").strip().lower()
+    if pack is None or not _h3_q8_pack_validated(pack):
+        out["reason"] = "no_compact_engine"
+    elif pack.parent != Path(src).parent.parent:
+        out["reason"] = "different_folder"
+    elif stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        out["reason"] = "linked"
+    elif lst.st_nlink > 1:
+        out["reason"] = "shared"        # another install links the same bytes
+    elif pref == "bf16":
+        out["reason"] = "full_engine_chosen"
+    elif _h3_job_running() or H3_APP_INSTALL.get("active"):
+        out["reason"] = "busy"
+    else:
+        out["available"] = True
+        out["bytes"] = int(lst.st_size)
+        out["reason"] = "ok"
+        out["offer"] = not out["dismissed"] and live.get("state") not in ("running", "done")
+    return out
+
+
+def h3_source_retire_dismiss() -> None:
+    """"Keep it": the offer never comes back by itself (Settings still has it)."""
+    _h3_retire_record(dismissed_at=iso_now())
+    h3_status_invalidate()
+
+
+def h3_source_retire_start() -> tuple[int, dict]:
+    status = h3_source_retire_status()
+    if not status["available"]:
+        return 409, {"error": "The full-precision H3 source cannot be removed right now.",
+                     "reason": status["reason"]}
+    with _H3_RETIRE_LOCK:
+        if _H3_RETIRE.get("state") == "running":
+            return 409, {"error": "Already freeing the space."}
+        _H3_RETIRE.clear()
+        _H3_RETIRE.update(state="running", started_ts=time.time())
+    threading.Thread(target=_h3_source_retire_thread, daemon=True, name="h3-source-retire").start()
+    return 202, {"ok": True, "started": True, "bytes": status["bytes"]}
+
+
+def _h3_source_retire_thread() -> None:
+    error = None
+    freed = 0
+    try:
+        paths = h3_paths()
+        src = Path(paths["dit"])
+        pack = _h3_q8_dit_dir()
+        push("[h3] checking the compact engine before freeing the full-precision source…")
+        check = h3_q8_pack_check(pack, digests=True)
+        # Re-check the conditions AFTER the long read: a render or a Settings
+        # change in the meantime wins.
+        again = h3_source_retire_status()
+        if not check["ok"]:
+            error = "The compact engine did not pass its check, so nothing was removed: " + "; ".join(check["errors"][:3])
+        elif not again["available"]:
+            error = f"Nothing was removed: the situation changed ({again['reason']})."
+        else:
+            receipt = {"schema": 1, "retired_at": iso_now(),
+                       "source": {"path": f"deepbeep-pruned-bf16/{H3_DIT_FILENAME}",
+                                  "bytes": src.stat().st_size, "sha256_pinned": H3_SOURCE_SHA256},
+                       "pack": check["files"],
+                       "studio_version": _h3_read_text(ROOT / "VERSION")}
+            atomic_write_text(pack / H3_SOURCE_RECEIPT, json.dumps(receipt, indent=1), mode=0o644)
+            before = _h3_free_bytes(src.parent)
+            src.unlink()
+            part = src.with_name(src.name + ".part")
+            if part.is_file() and not part.is_symlink():
+                part.unlink()
+            freed = max(0, _h3_free_bytes(pack) - before)
+            _h3_retire_record(retired_at=receipt["retired_at"], freed_bytes=freed,
+                              source_bytes=receipt["source"]["bytes"])
+            push(f"[h3] freed {freed / 1e9:.1f} GB: the full-precision source is removed; "
+                 "H3 keeps rendering with the same compact engine.")
+    except Exception as exc:                                     # noqa: BLE001
+        error = f"Nothing more was removed: {exc}"
+    with _H3_RETIRE_LOCK:
+        _H3_RETIRE.update(state="failed" if error else "done", error=error,
+                          freed_bytes=freed, finished_ts=time.time())
+    if error:
+        push("[h3] " + error)
+    h3_status_invalidate()
+
+
+# The explicit full engine after the source was freed: the same pinned, resumable,
+# checksummed download the Mac app uses (h3_app_fetch.fetch_one), one file.
+H3_SOURCE_BYTES = 41399442656
+_H3_SRC_DL: dict = {"state": "idle"}
+_H3_SRC_DL_LOCK = threading.Lock()
+
+
+def h3_source_download_start() -> tuple[int, dict]:
+    paths = h3_paths()
+    if paths.get("dit") is not None:
+        return 200, {"ok": True, "nothing_to_do": True}
+    if paths.get("models_root") is None:
+        return 409, {"error": "Install Hailuo H3 first."}
+    root = Path(paths["models_root"])
+    free = _h3_free_bytes(root)
+    if free < H3_SOURCE_BYTES + H3_SOURCE_RESERVE_BYTES:
+        return 409, {"error": (f"The full-precision engine needs {H3_SOURCE_BYTES / 1e9:.0f} GB plus "
+                               f"{H3_SOURCE_RESERVE_BYTES / 1e9:.0f} GB to spare; this disk has "
+                               f"{free / 1e9:.0f} GB free."), "disk": True}
+    with _H3_SRC_DL_LOCK:
+        if _H3_SRC_DL.get("state") == "running":
+            return 409, {"error": "Already downloading."}
+        _H3_SRC_DL.clear()
+        _H3_SRC_DL.update(state="running", started_ts=time.time(), bytes_total=H3_SOURCE_BYTES)
+    threading.Thread(target=_h3_source_download_thread, args=(root,), daemon=True,
+                     name="h3-source-download").start()
+    return 202, {"ok": True, "started": True}
+
+
+def _h3_source_download_thread(layout_root: Path) -> None:
+    error = None
+    fd = None
+    try:
+        fetch = _h3_app_fetch_mod()
+        spec = next(s for s in fetch.FILES if s[3] == "deepbeep-pruned-bf16")
+        # fetch.target(root, spec) = layout(root)/folder/name; layout_root IS the layout.
+        if not fetch._take_lock(layout_root):
+            raise RuntimeError("another Hailuo H3 download is running")
+        fd = fetch._LOCK_FD
+        push("[h3] downloading the full-precision engine (41.4 GB, resumable, checked)…")
+        # fetch_one writes to layout(root)/folder/name; hand it the root whose
+        # layout IS the folder H3 resolved (nested `<root>/models` or flat).
+        root = layout_root.parent if (layout_root.name == "models"
+                                      and fetch.layout(layout_root.parent) == layout_root) else layout_root
+        if fetch.layout(root) != layout_root:
+            raise RuntimeError(f"could not place the download beside the compact engine ({layout_root})")
+        err = fetch.fetch_one(root, spec)
+        if err:
+            error = err
+    except Exception as exc:                                     # noqa: BLE001
+        error = str(exc)
+    finally:
+        for f in (fd or ()):
+            try:
+                os.close(f)
+            except OSError:
+                pass
+    with _H3_SRC_DL_LOCK:
+        _H3_SRC_DL.update(state="failed" if error else "done", error=error, finished_ts=time.time())
+    push("[h3] " + (f"full-precision download stopped: {error}" if error
+                    else "the full-precision engine is back; Settings → Full (bf16) uses it."))
+    h3_status_invalidate()
+
+
+def _h3_small_capable() -> bool:
+    """The small pack is ready and this Mac has its floor (config ram_gb_min, 16 GB) and a
+    runner that can stream (--low-memory: the small pack's 16-36 GB lane depends on it)."""
+    try:
+        kind = h3_pack_choice()
+        st = h3_pack_state(kind) if kind in ("small", "q4") else h3_small_pack_state()
+    except Exception:                                              # noqa: BLE001
+        return False
+    return bool(st["ready"] and SYSTEM_RAM_GB + 0.5 >= st["ram_gb_min"]
+                and (SYSTEM_RAM_GB >= H3_MIN_RAM_GB_Q8 or _h3_runner_has_flag("--low-memory")))
+
+
 def h3_capable() -> bool:
     """True when this Mac has the unified memory H3 needs (~40 GiB peak).
 
@@ -15112,6 +16377,8 @@ def h3_capable() -> bool:
     if os.environ.get("LTX_H3_FORCE_CAPABLE", "").strip() in ("1", "true", "yes"):
         return True
     if SYSTEM_RAM_GB >= H3_MIN_RAM_GB:
+        return True
+    if _h3_small_capable():
         return True
     # Reduced-RAM lane: the Q8 DiT pack halves the render peak (27.3 GiB
     # measured), so a 48 GB-class Mac is genuinely capable once that pack
@@ -15128,6 +16395,58 @@ H3_INSTALL_MENU_TEXT = "Install Hailuo H3 (second video engine, ~75 GB)"
 # an entry pinokio.js never shows once the pack is complete.
 H3_BUILD_MENU_TEXT = "Build Hailuo H3 compact engine (weights kept — no re-download)"
 H3_REPAIR_MENU_TEXT = "Repair Hailuo H3 (weights kept — no re-download)"
+# A picture-only install (engine + the shared text encoder, no video files) is offered the video
+# part on its own: pinokio.js shows this entry instead of the ~75 GB one, with the same number
+# (install_components.json: h3_video minus h3_text), and the sentences below follow the menu.
+H3_ADD_VIDEO_MENU_PREFIX = "Add Hailuo H3 video (~"
+H3_ADD_VIDEO_MENU_SUFFIX = " GB more; the text encoder is kept)"
+
+
+def h3_add_video_menu_text() -> str:
+    sizes = h3_install_sizes(have={"h3_text"}).get("video") or {}
+    gb = round(int(sizes.get("download_bytes") or 47.2e9) / 1e9)
+    return f"{H3_ADD_VIDEO_MENU_PREFIX}{gb}{H3_ADD_VIDEO_MENU_SUFFIX}"
+
+
+def h3_install_menu_text() -> str:
+    """The sidebar's video install entry in this Mac's state: the full install, or, with the
+    shared text encoder already here from a picture-only install, only the video part."""
+    try:
+        if not h3_text_paths()["missing"] and not h3_paths()["weights_ok"]:
+            return h3_add_video_menu_text()
+    except Exception:                                              # noqa: BLE001
+        pass
+    return H3_INSTALL_MENU_TEXT
+
+
+def h3_video_download_gb() -> float:
+    """GB the H3 video install still downloads on this Mac (install_components.json, what is
+    already here subtracted: a picture-only install already holds the 28 GB text encoder)."""
+    try:
+        sizes = h3_install_sizes().get("video")
+        if sizes:
+            return int(sizes["download_bytes"]) / 1e9
+    except Exception:                                              # noqa: BLE001
+        pass
+    return 75.4
+
+
+def h3_size_facts() -> dict:
+    """The Hailuo H3 video sizes every screen quotes, from ONE source (install_components.json
+    with what is already here subtracted), so no string carries a
+    typed number (owner, 29 Nov 2026: "it needs to have accurate, up-to-date information").
+      download_gb  what still downloads
+      kept_gb      what stays once the build copy is cleared
+    The free space a download needs is the Models screen's own answer (model_choices card_fit), not
+    repeated here. A smaller H3 pack changes install_components.json and every screen follows."""
+    try:
+        sizes = h3_install_sizes().get("video") or {}
+        dl = int(sizes.get("download_bytes") or 0)
+        kept = int(sizes.get("kept_bytes") or 0)
+    except Exception:                                              # noqa: BLE001
+        dl, kept = int(h3_video_download_gb() * 1e9), 0
+    gb = lambda b: round(b / 1e9, 1)                                # noqa: E731
+    return {"download_gb": gb(dl), "kept_gb": gb(kept) or None}
 
 
 def h3_size_note() -> str:
@@ -15136,7 +16455,7 @@ def h3_size_note() -> str:
     v3.4.0 to v4.15.2 — a floor no code ever gated on — and it sat right under
     the install card's pitch, so a 48 GB owner read it as the verdict and gave
     up (X, 2026-09-24). The floors come from the constants the gates use."""
-    return (f"~75 GB · needs {h3_q8_floor_gb():.0f} GB+ unified memory "
+    return (f"~{h3_video_download_gb():.0f} GB · needs {h3_q8_floor_gb():.0f} GB+ unified memory "
             f"(compact Q8 engine; {H3_MIN_RAM_GB:.0f} GB+ also unlocks the full "
             f"bf16 engine) · MiniMax H3 Community License (not valid in the EU, UK, South Korea or US)")
 
@@ -15171,7 +16490,7 @@ def _h3_q8_lane_mac(ram: str) -> str:
             return ("Hailuo H3's files are on this Mac; it finishes setting up by itself "
                     "(or press Download Hailuo H3 on its card). Render on LTX for now.")
         return (f"Hailuo H3 can run on this Mac ({ram}). Download it from its card "
-                f"(click Hailuo H3 in the engine switcher): about 75 GB, once. "
+                f"(click Hailuo H3 in the engine switcher): about {h3_video_download_gb():.0f} GB, once. "
                 f"Render on LTX until then.")
     return (f"Hailuo H3 can run on this Mac ({ram}), but "
             f"it isn't set up in the Mac app yet. Render on LTX.")
@@ -15230,6 +16549,10 @@ def h3_ram_verdict() -> dict:
     if SYSTEM_RAM_GB >= H3_MIN_RAM_GB:
         return {"lane": "bf16", "blocked": False, "needs_q8_dit": False,
                 "floor_gb": H3_MIN_RAM_GB, "message": ""}
+    if _h3_small_capable():
+        # Hailuo H3 small pack: ready, and this Mac has its floor (h3_small_pack_state).
+        return {"lane": "small", "blocked": False, "needs_q8_dit": False,
+                "floor_gb": 16.0, "message": ""}
     if SYSTEM_RAM_GB >= q8_floor:
         if _h3_q8_dit_dir() is not None:
             return {"lane": "q8", "blocked": False, "needs_q8_dit": False,
@@ -15263,7 +16586,7 @@ def h3_ram_verdict() -> dict:
                     f"the compact Q8 engine, which needs "
                     f"{q8_floor:.0f} GB ({ram}). It is not installed "
                     f"yet: in Pinokio, open Phosphene in the sidebar and click "
-                    f"'{H3_INSTALL_MENU_TEXT}'. The install downloads what "
+                    f"'{h3_install_menu_text()}'. The install downloads what "
                     f"is missing of ~75 GB and builds the compact engine at "
                     f"the end (about 5 more minutes). Render on LTX until "
                     f"then."), _h3_q8_lane_mac(ram)),
@@ -15443,11 +16766,28 @@ def h3_supports_lora() -> bool:
     return _h3_runner_has_flag("--lora")
 
 
+def _h3_q8_pack_validated(d: Path) -> bool:
+    """A complete pack that h3_build_q8.sh also VALIDATED: `.built_ok` is written
+    only after `load_dit()` succeeded on it in a fresh process. The same test as
+    scripts/pinokio/h3_app_fetch.py q8_validated() and h3_roots.sh."""
+    return _h3_q8_pack_complete(d) and (d / ".built_ok").is_file()
+
+
 def _h3_holds_dit(root: Path) -> bool:
-    """Find the bf16 master, or a complete Linux Q8 pack."""
+    """Find the bf16 master, or a compact Q8 pack that can stand in for it.
+
+    The master's only jobs are building the Q8 pack and the explicit
+    full-precision choice: every Mac renders the pack by default
+    (h3_dit_choice). So once the pack is built and validated, a root without
+    the 41 GB master is still an installed H3 on macOS too (smaller installs,
+    17 Nov 2026), and the user may free that space. Linux keeps its older,
+    looser rule (#94: a complete pack, no marker needed)."""
     if (root / "deepbeep-pruned-bf16" / H3_DIT_FILENAME).is_file():
         return True
-    return not hostinfo.IS_MAC and _h3_q8_pack_complete(root / H3_DIT_Q8_DIRNAME)
+    pack = root / H3_DIT_Q8_DIRNAME
+    if hostinfo.IS_MAC:
+        return _h3_q8_pack_validated(pack)
+    return _h3_q8_pack_complete(pack)
 
 
 def _h3_turbo_dir() -> Path:
@@ -16019,7 +17359,7 @@ def h3_turbo_status() -> dict:
         # can take a LoRA at all. `installing` mirrors the in-flight download so /status never
         # claims idle while a fetch is streaming.
         "install_available": bool(supported),
-        "installing": _h3_turbo_dl_state.get("status") == "downloading",
+        "installing": _h3_turbo_dl_state.get("status") in ("downloading", "building"),
         # H3-29: this named H3_TURBO_LORA_FILE (the retired v1.0 LightX2V
         # GitHub release asset) unconditionally, while the actual one-click
         # install (_h3_turbo_asset() with no key) has fetched
@@ -16969,7 +18309,9 @@ def ph3image_status() -> dict:
     supported = ph3image_supported()
     paths = ph3image_paths()
     downloaded = bool(paths["files_ok"])
-    h3_ready = not h3_paths()["missing"]
+    # The adapter rides the full install's video model (ready-made Compact/Smallest packs hold neither).
+    _hp = h3_paths()
+    h3_ready = not _hp["missing"] and _hp.get("pack") not in ("small", "q4")
     return {
         "available": bool(supported and downloaded and h3_ready),
         "supported": supported,
@@ -17134,10 +18476,10 @@ def _ph3image_fetch_bg(target_dir, push_log, runner=None) -> None:
 def _ph3image_install(push_log, fetch_fn=None) -> dict:
     """On-demand fetch of P-H3-Image (one at a time). The route has already checked the licence."""
     paths = h3_paths()
-    if paths["missing"]:
+    if paths["missing"] or paths.get("pack") in ("small", "q4"):
+        why = "; ".join(paths["missing"]) if paths["missing"] else "requires the Full quality Hailuo H3 install"
         return {"ok": False,
-                "error": "P-H3-Image runs on the Hailuo H3 pack, and H3 isn't fully installed yet: "
-                         + "; ".join(paths["missing"])}
+                "error": "P-H3-Image runs on the Full quality Hailuo H3 pack, and it isn't installed yet: " + why}
     if not ph3image_supported():
         return {"ok": False,
                 "error": _dist.say(
@@ -17199,10 +18541,37 @@ H3IMAGE_PACK_FILES = ("dit/config.json", "dit/quant_config.json", "dit/adaln_cac
                       "dit/ASSET_SHA256.json", "pdd_config.json", "LICENSE", "NOTICE")
 H3IMAGE_FORWARDS = 6                           # six forwards, one fused head each
 H3IMAGE_TIERS = {"draft": 4, "standard": 8, "high": 16}      # megapixels
-H3IMAGE_DOWNLOAD_GB = 68.6                     # 12 original shards (66.3) + the image VAE (2.3), converted shard by shard here
-# Peak extra disk while converting is ~26 GB (one source shard + the converted output so far);
-# the finished pack is ~21 GB. 30 GB free is the floor the install checks.
-H3IMAGE_DISK_NEED_GB = 30.0
+
+
+
+def _install_components():
+    """install_components (the one size manifest), or None when it cannot be read (a pack
+    that compiled the module away from its .json): every caller keeps a fallback number."""
+    try:
+        import install_components as _ic  # noqa: PLC0415
+        _ic.load()
+        return _ic
+    except Exception:                                              # noqa: BLE001
+        return None
+
+
+def _install_component_gb(cid: str, field: str, fallback: float) -> float:
+    ic = _install_components()
+    try:
+        return int(ic.component(cid)[field]) / 1e9 if ic else fallback
+    except Exception:                                              # noqa: BLE001
+        return fallback
+
+
+# Sizes read install_components.json; the literals are the fallbacks (5.0.31 numbers).
+# 12 original shards (66.3) + the image VAE (2.3), converted shard by shard here.
+H3IMAGE_DOWNLOAD_GB = round(_install_component_gb("h3image_pack", "download_bytes", 68.6), 1)
+# Peak extra disk while converting = the finished pack (~23.8 GB estimated) + one source shard
+# being converted (5.8 GB): 30 GB free is the floor the install checks.
+H3IMAGE_DISK_NEED_GB = float(math.ceil(_install_component_gb("h3image_pack", "disk_bytes", 24.2)
+                                       + _install_component_gb("h3image_pack", "transient_bytes", 5.8)))
+#: The shared H3 text encoder (ddalcu-q8 text files + the upstream text config), 28.2 GB.
+H3_TEXT_DOWNLOAD_GB = round(_install_component_gb("h3_text", "download_bytes", 28.2), 1)
 H3IMAGE_LICENCE_KEY = "minimax-h3-image"       # model_licences.LICENCES key
 H3IMAGE_LICENSE = "MiniMax-H3-Image Community License"
 H3IMAGE_NAME = "MiniMax-H3-Image"
@@ -17248,11 +18617,252 @@ def _h3image_eta_text(sec: float) -> str:
 
 
 def _h3image_dir() -> Path:
-    """Beside the other H3 weight components."""
-    for root in _h3_model_roots():
+    """Beside the other H3 weight components.
+
+    Picture-only installs (17 Nov 2026) have no video DiT, so after the root that holds it
+    (unchanged for every video install) come: a pack folder already on disk in either layout
+    (a finished or half-converted pack is never orphaned), the root that holds the shared
+    text encoder, and last the folder the text fetch would write (h3_app_fetch.layout). A
+    picture-only pack therefore sits beside its text encoder, in the same root a later video
+    install writes into, so adding video never moves or re-fetches it."""
+    roots = _h3_model_roots()
+    for root in roots:
         if _h3_holds_dit(root):
             return root / H3IMAGE_DIRNAME
-    return H3_MODELS / H3IMAGE_DIRNAME
+    for root in roots:
+        if (root / H3IMAGE_DIRNAME).is_dir():
+            return root / H3IMAGE_DIRNAME
+    text = h3_text_paths()
+    if text["root"] is not None:
+        return Path(text["root"]) / H3IMAGE_DIRNAME
+    return _h3_text_install_root() / H3IMAGE_DIRNAME
+
+
+# ---- The shared text encoder on its own (picture-only installs, 17 Nov 2026) ---------------------
+# MiniMax-H3-Image loads its own DiT pack, image decoder and fused heads, plus the H3 text encoder
+# (ddalcu-q8: weights + tokenizer files; the vision tower inside it for edits) and the upstream
+# text_encoder/config.json. It never opens the 41 GB video source, the Q8 video engine or the
+# video/audio decoders, but h3image_status/_h3image_install used to require h3_paths() (the whole
+# video install) before offering it. h3_text_paths() is the picture runner's real dependency: one
+# folder shared with video (a complete video install resolves to exactly the folders h3_paths()
+# names), so adding video later reuses it and there is never a second copy.
+H3_TEXT_FILES = ("text_encoder.safetensors", "config.json", "tokenizer.json",
+                 "tokenizer_config.json", "vocab.json", "merges.txt")
+# The Pinokio sidebar entry for a picture-only install (install_h3_pictures.js). pinokio.js
+# builds the same string from install_components.json (test_h3_pictures_install.py holds them).
+H3_PICTURES_MENU_PREFIX = "Install Hailuo H3 pictures only (MiniMax-H3-Image"
+
+
+def h3_pictures_menu_text() -> str:
+    """'Install Hailuo H3 pictures only (MiniMax-H3-Image, ~97 GB download, ~52 GB kept)'."""
+    sizes = h3_install_sizes(have=()).get("pictures") or {}
+    dl, kept = sizes.get("download_bytes"), sizes.get("kept_bytes")
+    if not dl:
+        return H3_PICTURES_MENU_PREFIX + ")"
+    return f"{H3_PICTURES_MENU_PREFIX}, ~{round(dl / 1e9)} GB download, ~{round(kept / 1e9)} GB kept)"
+
+
+def h3_text_paths() -> dict:
+    """Where the shared H3 text encoder is: {"root", "text_dir", "text_config", "missing",
+    "shared_with_video"}. Never raises; `missing` names what a picture-only install lacks."""
+    p = h3_paths()
+    # Ready-made Compact/Smallest packs hold decoders and tokenizer in compact_root, not the 28.2 GB Q8 text encoder.
+    if p.get("compact_root") is not None and p.get("text_config") is not None \
+            and (p.get("pack") not in ("small", "q4")
+                 or _h3_real_file(Path(p["compact_root"]) / H3_TEXT_ENCODER_FILE, 1)):
+        return {"root": Path(p.get("models_root") or Path(p["compact_root"]).parent),
+                "text_dir": Path(p["compact_root"]),
+                "text_config": Path(p["text_config"]), "missing": [], "shared_with_video": True}
+    cfg_rel = "upstream-meta/" + "/".join(H3_TEXT_CONFIG_REL)
+    names = list(dict.fromkeys([os.environ.get("LTX_H3_COMPACT_DIR", "").strip() or "ddalcu-q8",
+                                "ddalcu-q8"]))
+    best: list[str] | None = None
+    for root in _h3_model_roots():
+        cfg = root.joinpath("upstream-meta", *H3_TEXT_CONFIG_REL)
+        for name in names:
+            d = root / name
+            miss = [f"{name}/{f}" for f in H3_TEXT_FILES if not _h3_real_file(d / f, 1)]
+            if not cfg.is_file():
+                miss.append(cfg_rel)
+            if not miss:
+                return {"root": root, "text_dir": d, "text_config": cfg, "missing": [],
+                        "shared_with_video": False}
+            if best is None or len(miss) < len(best):
+                best = miss
+    return {"root": None, "text_dir": None, "text_config": None,
+            "missing": best or [f"ddalcu-q8/{f}" for f in H3_TEXT_FILES] + [cfg_rel],
+            "shared_with_video": False}
+
+
+def _h3_text_install_root() -> Path:
+    """The folder a text fetch writes into: h3_app_fetch.layout(H3_MODELS), the same rule as
+    h3_roots.sh, so Pinokio, the Mac app and the panel agree on one place."""
+    try:
+        return Path(_h3_app_fetch_mod().layout(H3_MODELS))
+    except Exception:                                              # noqa: BLE001
+        return H3_MODELS / "models"
+
+
+def _h3_engine_present() -> bool:
+    """The H3 engine checkout and its interpreter (what any H3 mode, pictures too, runs in)."""
+    return _h3_python() is not None and (H3_ROOT / "scripts").is_dir()
+
+
+def _h3image_can_setup_engine() -> bool:
+    """The Mac app can install the pinned runner itself (h3_app_runner.sh, no weights)."""
+    try:
+        return bool(h3_app_install_supported() and h3_app_install_ram_ok())
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def h3_installed_components() -> set:
+    """install_components.json ids already on this Mac, for size lines that count only what is
+    missing. Probes files only; a partial download counts as missing."""
+    have: set = set()
+    if not h3_text_paths()["missing"]:
+        have.add("h3_text")
+    for root in _h3_model_roots():
+        if (root / "deepbeep-pruned-bf16" / H3_DIT_FILENAME).is_file():
+            have.add("h3_video_source")
+        for comp, fname in (("h3_video_vae", "video_vae.safetensors"),
+                            ("h3_audio_vae", "audio_vae.safetensors")):
+            if (root / "ddalcu-q8" / fname).is_file():
+                have.add(comp)
+        if (root / "tae" / "taeh3.safetensors").is_file():
+            have.add("h3_tae")
+    try:
+        if _h3_q8_dit_dir() is not None:
+            have.add("h3_video_q8")
+    except Exception:                                              # noqa: BLE001
+        pass
+    if h3image_paths()["files_ok"]:
+        have.add("h3image_pack")
+    try:
+        _sp = h3_small_pack_state()
+        if _sp["installed"] and _h3_q8_pack_complete(Path(_sp["dit"])):
+            have.add("h3_small_q6")
+        if _h3_real_file(Path(_sp["adapter"]), 1) and _h3_real_file(Path(_sp["sink"]), 1):
+            have.add("h3_small_text")
+        if _h3_real_file(Path(_sp["pack"]).joinpath(*H3_Q4_ENCODER_REL), 1):
+            have.add("h3_compact_text")
+        if not [m for m in _sp["missing"] if m.startswith(("ddalcu-q8/config", "ddalcu-q8/tok",
+                                                           "ddalcu-q8/vocab", "ddalcu-q8/merges",
+                                                           "upstream-meta/"))]:
+            have.add("h3_text_tok")
+        if _sp["gemma_ok"]:
+            have.add("gemma4_25")
+    except Exception:                                              # noqa: BLE001
+        pass
+    return have
+
+
+def h3_install_sizes(have=None) -> dict:
+    """Download / kept / peak bytes still ahead for each H3 install type, from
+    install_components.json with what is already here subtracted: "video", "pictures", "both".
+    The first-run chooser, the Image Studio chip and the H3 size note read this one answer.
+    A type is None when the manifest cannot be read."""
+    have = h3_installed_components() if have is None else set(have)
+    ic = _install_components()
+    out: dict = {"have": sorted(have)}
+    for key, kind in (("video", "h3_video"), ("pictures", "h3_pictures"), ("both", "h3_both")):
+        try:
+            out[key] = ic.totals(kind, have=have) if ic else None
+        except Exception:                                          # noqa: BLE001
+            out[key] = None
+    return out
+
+
+# ---- MiniMax-H3-Image on the Hailuo H3 small pack (29 Nov 2026) ----------------------------------
+# MiniMax-H3-Image conditions on exactly what H3 video does: the same Qwen3-VL encoder class and
+# weights (ddalcu-q8), tokenizer, hidden layer and text config, and a text-only picture is
+# presented the same way (the prompt as written, every row tagged text). So on a Mac that
+# renders the small pack, the small pack's text encoder (Gemma 4 12B + adapter, through
+# scripts/h3_small/run.py) reads a picture's words too, and the 28.2 GB encoder is not needed
+# for text to image. Measured on a 64 GB M4 Max, 4 MP, 3 prompts: peak 23.6 GB instead of
+# 28.0 GB, the text step 8.0-8.1 GB instead of 28.0 GB, 10-20 s faster per picture, the
+# same pictures (signs spelled right on both). An edit (reference pictures) feeds the
+# encoder's vision tower and follows the small pack's `pictures` policy, like video References.
+#: The small pack's text step for a picture, peak footprint (8.0-8.1 GB measured), rounded up.
+#: Gemma is held whole and never streamed, so this is also the floor of the streamed mode.
+H3IMAGE_SMALL_TEXT_PEAK_GB = 8.5
+
+
+def h3image_small_text() -> dict | None:
+    """h3_small_pack_state() when pictures read their words with the small pack (this Mac
+    renders the small pack, h3_pack_choice), else None. Never raises."""
+    try:
+        if h3_pack_choice() != "small":
+            return None
+        st = h3_small_pack_state()
+        if not st["ready"]:
+            return None
+        # A picture edit keeps its own policy (h3_small_image_pictures_policy): 5.0.98 proved text-only for video only.
+        return {**st, "pictures": h3_small_image_pictures_policy()}
+    except Exception:                                              # noqa: BLE001
+        return None
+
+
+def h3image_text() -> dict:
+    """The text side of a MiniMax-H3-Image render: h3_text_paths(), or on the small pack its
+    own folders (the tokenizer and config beside the decoders) plus `small` (the pack state)
+    and `edit_needs_encoder` (an edit must first fetch the 28.2 GB encoder: full-encoder
+    policy and the file is not here)."""
+    small = h3image_small_text()
+    if small is None:
+        return {**h3_text_paths(), "small": None, "edit_needs_encoder": False}
+    return {"root": Path(small["root"]), "text_dir": Path(small["compact_root"]),
+            "text_config": Path(small["text_config"]), "missing": [], "shared_with_video": True,
+            "small": small,
+            "edit_needs_encoder": bool(small["pictures"] == "full-encoder" and small["encoder"] is None)}
+
+
+def h3image_small_edit_message(gb: float) -> str:
+    return (f"This picture uses reference pictures. On the Hailuo H3 small pack an edit needs "
+            f"the full Hailuo H3 text encoder, a {gb:.1f} GB download, once. Download it, or "
+            f"make the picture from text only.")
+
+
+def h3image_small_edit_refusal(cfg, p: dict) -> dict | None:
+    """Submit-time refusal for a MiniMax-H3-Image edit on a small-pack Mac without the 28.2 GB
+    encoder (full-encoder policy): the size and the one-click download, before the job waits
+    its turn. Text to image is never refused here."""
+    if getattr(cfg, "kind", "") != "h3image" or not (p.get("refs") or []):
+        return None
+    try:
+        if not h3image_text()["edit_needs_encoder"]:
+            return None
+    except Exception:                                              # noqa: BLE001
+        return None
+    return h3_text_encoder_offer(h3image_small_edit_message, kind="picture")
+
+
+def h3image_install_plan() -> dict:
+    """What a MiniMax-H3-Image install still fetches and the free disk it needs: the shared
+    text encoder when missing (exact bytes left, partial downloads counted) plus the image pack.
+    On the small pack text to image needs no encoder, so none is planned (h3image_text)."""
+    text = h3image_text()
+    pack = h3image_paths()
+    text_left = 0
+    if text["missing"]:
+        try:
+            text_left = int(_h3_app_fetch_mod().plan(H3_MODELS, components="h3_text")["remaining_bytes"])
+        except Exception:                                          # noqa: BLE001
+            text_left = int(H3_TEXT_DOWNLOAD_GB * 1e9)
+    pack_dl = 0 if pack["files_ok"] else int(H3IMAGE_DOWNLOAD_GB * 1e9)
+    pack_need = 0
+    if not pack["files_ok"]:
+        # What is already in the folder (a resumed or partial download) counts against the need.
+        try:
+            pack_have = sum(f.stat().st_size for f in Path(pack["dir"]).rglob("*") if f.is_file())
+        except OSError:
+            pack_have = 0
+        pack_need = int(max(8.0, H3IMAGE_DISK_NEED_GB - pack_have / 1e9) * 1e9)
+    sizes = h3_install_sizes().get("pictures") or {}
+    return {"text_bytes": text_left, "pack_bytes": pack_dl, "download_bytes": text_left + pack_dl,
+            "kept_bytes": int(sizes.get("kept_bytes") or 0),
+            "need_bytes": text_left + pack_need,
+            "missing": (["h3_text"] if text["missing"] else []) + ([] if pack["files_ok"] else ["h3image_pack"])}
 
 
 def _h3image_script() -> Path:
@@ -17324,7 +18934,14 @@ def h3image_need_gb(tier: str = "standard", refs: int = 0) -> float:
     if not h3image_lowmem_active():
         return H3IMAGE_PEAK_GB
     peak = float(H3IMAGE_LOWMEM_PEAK_GB.get(tier, H3IMAGE_LOWMEM_PEAK_GB["high"]))
-    return round(peak + H3IMAGE_LOWMEM_PER_REF_GB * max(0, int(refs or 0)), 2)
+    need = round(peak + H3IMAGE_LOWMEM_PER_REF_GB * max(0, int(refs or 0)), 2)
+    small = h3image_small_text()
+    if small is not None and not (refs and small["pictures"] == "full-encoder"):
+        # The small pack's text step is Gemma held whole (never streamed): it, not the
+        # streamed DiT, can be the largest phase. An edit under full-encoder streams the H3
+        # encoder as before.
+        need = max(need, H3IMAGE_SMALL_TEXT_PEAK_GB)
+    return need
 
 
 def h3image_eta_sec(tier: str) -> float:
@@ -17369,28 +18986,61 @@ def h3image_paths() -> dict:
 
 
 def h3image_status() -> dict:
-    """/status block: can the engine run it, are the files here, what does it cost."""
+    """/status block: can the engine run it, are the files here, what does it cost.
+
+    Picture-only (17 Nov 2026): it needs the H3 engine checkout + venv, the shared text encoder
+    (h3_text_paths) and its own pack, not the video model. A missing text encoder is part of
+    the one-click download, and in the Mac app so is a missing engine (h3_app_runner.sh); only a
+    Pinokio install without the engine is sent to the sidebar (reason h3_missing)."""
     supported = h3image_supported()
     paths = h3image_paths()
     downloaded = bool(paths["files_ok"])
-    h3_ready = not h3_paths()["missing"]
+    text = h3image_text()
+    text_ready = not text["missing"]
+    engine = _h3_engine_present()
+    can_setup = (not engine) and _h3image_can_setup_engine()
+    h3_ready = bool(engine and text_ready)        # everything the pack runs on besides itself
+    if not engine and not can_setup:
+        reason = "h3_missing"
+    elif engine and not supported:
+        reason = "engine_too_old"
+    elif not (downloaded and text_ready and supported):
+        reason = "not_downloaded"
+    else:
+        reason = "ok"
+    plan = h3image_install_plan() if reason == "not_downloaded" else {}
     return {
-        "available": bool(supported and downloaded and h3_ready),
+        "available": bool(supported and downloaded and text_ready),
         "supported": supported,
         "downloaded": downloaded,
         "h3_ready": h3_ready,
-        "reason": ("h3_missing" if not h3_ready else "engine_too_old" if not supported
-                   else "not_downloaded" if not downloaded else "ok"),
+        "text_ready": text_ready,
+        "video_ready": not h3_paths()["missing"],
+        "reason": reason,
+        "setup_hint": (_dist.say(f"MiniMax-H3-Image runs on the Hailuo H3 engine and its text encoder, "
+                                 f"not on the video model. In Pinokio, open Phosphene in the sidebar and "
+                                 f"click '{h3_pictures_menu_text()}', then come back.",
+                                 "MiniMax-H3-Image needs the Hailuo H3 engine, which this Mac app "
+                                 "cannot set up yet.") if reason == "h3_missing" else ""),
         "modes": ["t2i", "edit"] if h3image_edit_supported() else ["t2i"], "max_refs": h3image_max_refs(),
         "forwards": H3IMAGE_FORWARDS, "steps": H3IMAGE_FORWARDS,
         "tiers": h3image_tiers(), "eta_sec": {t: h3image_eta_sec(t) for t in h3image_tiers()},
         "lowmem": h3image_lowmem_active(),
-        "download_gb": H3IMAGE_DOWNLOAD_GB, "disk_need_gb": H3IMAGE_DISK_NEED_GB,
+        # What is still to fetch: the pack, plus the shared text encoder when it is not here.
+        "download_gb": (round(plan["download_bytes"] / 1e9, 1) if plan else
+                        round(H3IMAGE_DOWNLOAD_GB + (0.0 if text_ready else H3_TEXT_DOWNLOAD_GB), 1)),
+        "disk_need_gb": (round(plan["need_bytes"] / 1e9, 1) if plan else H3IMAGE_DISK_NEED_GB),
+        "needs": list(plan.get("missing") or []),
         "repo": H3IMAGE_REPO, "license": H3IMAGE_LICENSE,
         "name": H3IMAGE_NAME, "label": H3IMAGE_LABEL,
         "credit": H3IMAGE_CREDIT, "notice": H3IMAGE_NOTICE,
-        "missing": list(paths["missing"]),
-        "install_available": bool(supported and h3_ready),
+        "missing": list(paths["missing"]) + ([] if text_ready else ["the shared H3 text encoder"]),
+        # Hailuo H3 small pack: text to image reads its words with the small pack; an edit may
+        # first need the 28.2 GB encoder (refused up front with a one-click download).
+        "text_pack": "small" if text["small"] is not None else "full",
+        "edit_needs_text_encoder": bool(text["edit_needs_encoder"]),
+        "text_encoder_gb": round(h3_text_encoder_bytes() / 1e9, 1) if text["edit_needs_encoder"] else 0.0,
+        "install_available": bool((engine and supported) or can_setup),
         "installing": _h3image_dl_state.get("status") in ("downloading", "building"),
         "download": dict(_h3image_dl_state),
     }
@@ -17399,7 +19049,7 @@ def h3image_status() -> dict:
 def h3image_engine_config(tier: str = "standard"):
     """The three quality tiers (4 / 8 / 16 MP); anything else is Standard."""
     py = _h3_python()
-    paths = h3_paths()
+    paths = h3image_text()              # the shared text encoder (or the small pack's); no video file
     tier = str(tier).lower()
     mp = h3image_tiers().get(tier, H3IMAGE_TIERS["standard"])
     return agent_image_engine.ImageEngineConfig(
@@ -17407,12 +19057,60 @@ def h3image_engine_config(tier: str = "standard"):
         h3image_python_path=str(py) if py else "",
         h3image_script_path=str(_h3image_script()),
         h3image_root=str(_h3image_dir()),
-        h3image_text_dir=str(paths.get("compact_root") or ""),
+        h3image_text_dir=str(paths.get("text_dir") or ""),
         h3image_text_config=str(paths.get("text_config") or ""),
         h3image_mp=float(mp),
         # Low-memory mode when the runner has it; the pre-flight fills h3image_budget_gb.
         h3image_memory="auto" if h3image_lowmem_active() else "",
+        h3image_batch_script=str(_h3image_batch_script()),
+        h3image_engine_root=str(H3_ROOT),
+        # Small pack: every MiniMax-H3-Image runner goes through its launcher (Gemma + adapter).
+        h3image_small_prefix=(tuple(h3_small_launcher_args(paths["small"]))
+                              if paths["small"] is not None else ()),
+        **h3image_keep_loaded_fields(),
     )
+
+
+def _h3image_batch_script() -> Path:
+    """The Studio's own runner that draws every picture of a job in one engine process."""
+    return ROOT / "scripts" / "h3_image_batch.py"
+
+
+def h3image_keep_loaded_spec() -> dict | None:
+    """Pro ledger row h3-image-keep: the signed Pro pack's answer for keeping the picture model loaded
+    between pictures on this Mac, or None (Free, no pack, the pack declined this Mac, or turned off with
+    PHOSPHENE_H3IMAGE_KEEP_LOADED=0). The answer names the worker file the pack installed beside the
+    Studio and, per memory tier, what it keeps and the free memory a fresh worker needs; the Studio
+    holds none of those values."""
+    if (os.environ.get("PHOSPHENE_H3IMAGE_KEEP_LOADED") or "").strip() in ("0", "false", "no"):
+        return None
+    if not bool(pro_status().get("active")):
+        return None
+    doc = _h3_pro_addon("h3_image_keep")
+    if not doc or not doc.get("worker") or not isinstance(doc.get("tiers"), list):
+        return None
+    import hostinfo
+    ram_gb = hostinfo.total_ram_bytes() / 1024**3
+    tier = None
+    for row in sorted(doc["tiers"], key=lambda r: float(r.get("min_gb") or 0), reverse=True):
+        if ram_gb >= float(row.get("min_gb") or 0):
+            tier = row
+            break
+    if not tier or not tier.get("retain") or not tier.get("cold_gb"):
+        return None
+    script = ROOT / str(doc["worker"])
+    if not script.is_file():
+        return None
+    return {"script": str(script), "retain": str(tier["retain"]), "cold_gb": float(tier["cold_gb"])}
+
+
+def h3image_keep_loaded_fields() -> dict:
+    """The ImageEngineConfig fields for the resident worker: empty on Free."""
+    spec = h3image_keep_loaded_spec()
+    if not spec:
+        return {}
+    return {"h3image_warm_service": True, "h3image_warm_script": spec["script"],
+            "h3image_retain": spec["retain"], "h3image_warm_cold_gb": spec["cold_gb"]}
 
 
 def h3image_engine_rows() -> list[dict]:
@@ -17440,7 +19138,8 @@ def h3image_engine_rows() -> list[dict]:
             "cached": bool(status["downloaded"]), "ram_need_gb": round(float(need), 1),
             "mac_gb_needed": int(mac_gb), "fits_mac": bool(fits), "partial": False, "partial_gb": 0,
             "family_installed": bool(status["supported"] and status["h3_ready"]),
-            "download_gb": H3IMAGE_DOWNLOAD_GB, "sec_per_image": sec, "cold_start_sec": 0.0,
+            "h3image_hint": status.get("setup_hint") or "",
+            "download_gb": status["download_gb"], "sec_per_image": sec, "cold_start_sec": 0.0,
             "samples_source": samples, "gated": False, "megapixels": cfg.h3image_mp,
             "version_label": "%s — %s (%d MP, %s)" % (
                 H3IMAGE_NAME, tier.capitalize(), h3image_tiers()[tier], _h3image_eta_text(sec)),
@@ -17485,6 +19184,7 @@ def _h3image_fetch_bg(target_dir, push_log, runner=None) -> None:
         proc = (runner or subprocess.Popen)(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             errors="replace", env=_h3_v13_fetch_env())
+        _H3IMAGE_PROC["proc"] = proc
         tail: list[str] = []
         for line in proc.stdout:
             line = line.rstrip()
@@ -17507,17 +19207,120 @@ def _h3image_fetch_bg(target_dir, push_log, runner=None) -> None:
         _h3image_dl_state.update(status="error", error=str(exc)[:400])
         push_log(f"[image:h3-image] download failed: {exc}")
     finally:
+        _H3IMAGE_PROC["proc"] = None
         h3_status_invalidate()
 
 
-def _h3image_install(push_log, fetch_fn=None) -> dict:
-    """On-demand fetch of MiniMax-H3-Image (one at a time). The route has already checked the licence."""
-    paths = h3_paths()
-    if paths["missing"]:
+# The running picture fetch, so the first-run chooser's Pause can stop it
+# (model_choices.pause). The fetcher resumes shard by shard on the next start.
+_H3IMAGE_PROC: dict = {"proc": None}
+
+
+def h3image_install_stop() -> bool:
+    proc = _H3IMAGE_PROC.get("proc")
+    if proc is None or proc.poll() is not None:
+        return False
+    try:
+        proc.terminate()
+    except OSError:
+        return False
+    return True
+
+
+def _h3image_prereq_steps() -> list[tuple[str, str, list, dict]]:
+    """What has to happen before the pack can be fetched, as (key, label, argv, env):
+    the Mac app's pinned runner when this Studio has no H3 engine yet, and the shared text
+    encoder (h3_app_fetch.py --components h3_text) when it is not on this Mac. Nothing for a
+    Mac that already has video: the text encoder is shared, never fetched twice."""
+    steps: list[tuple[str, str, list, dict]] = []
+    if not _h3_engine_present() and _h3image_can_setup_engine():
+        steps.append(("runner", "Setting up the Hailuo H3 engine",
+                      ["/bin/bash", str(_h3_install_runner_script()), str(ROOT)], _h3_app_install_env()))
+    if h3image_text()["missing"]:
+        # Imported by name from ROOT (cwd), like the Mac app's own weights step, so a compiled
+        # Pro copy of the fetcher runs the same way. Stdlib + curl: any Python 3 will do.
+        steps.append(("text", f"Downloading the shared H3 text encoder (~{H3_TEXT_DOWNLOAD_GB:g} GB)",
+                      [sys.executable, "-u", "-c",
+                       "import sys; from scripts.pinokio.h3_app_fetch import main; sys.exit(main())",
+                       "--root", str(H3_MODELS), "--components", "h3_text"], _h3_v13_fetch_env()))
+    return steps
+
+
+def _h3image_prepare_bg(steps, push_log, fetch_fn, runner=None) -> None:
+    """Run the prerequisite steps in order, then the pack fetch. One thread, one state dict
+    (_h3image_dl_state), so the Image Studio chip shows the whole download as one."""
+    tail: list[str] = []
+    try:
+        for key, label, argv, env in steps:
+            _h3image_dl_state.update(status="downloading", step=label[:160])
+            push_log(f"[image:h3-image] {label}")
+            proc = (runner or subprocess.Popen)(
+                argv, cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors="replace")
+            # The chooser's Pause stops the text-encoder step too (h3image_install_stop);
+            # h3_app_fetch.py keeps finished files and resumes .part files on the next start.
+            _H3IMAGE_PROC["proc"] = proc
+            word = ""
+            tail = []
+            for line in proc.stdout:
+                line = line.rstrip()
+                if not line:
+                    continue
+                if line.startswith("@@result h3 "):
+                    word = line.split()[-1]
+                    continue
+                if line.startswith("@@progress"):
+                    continue
+                tail = (tail + [line])[-6:]
+                _h3image_dl_state.update(step=line[:160])
+            rc = proc.wait()
+            _H3IMAGE_PROC["proc"] = None
+            # h3_app_runner.sh always exits 0; its result word says what happened.
+            ok = word in ("have", "built") if key == "runner" else rc == 0
+            if not ok:
+                reason = next((t for t in reversed(tail) if t.startswith("FATAL error:")), "")
+                reason = reason[len("FATAL error:"):].strip() if reason else (" | ".join(tail) or f"exit {rc}")
+                raise RuntimeError(f"{label} stopped: {reason}")
+            h3_status_invalidate()
+        if not h3image_supported():
+            raise RuntimeError("the Hailuo H3 engine on this Mac predates MiniMax-H3-Image")
+    except Exception as exc:                                       # noqa: BLE001
+        _H3IMAGE_PROC["proc"] = None
+        _h3image_dl_state.clear()
+        _h3image_dl_state.update(status="error", error=str(exc)[:400])
+        push_log(f"[image:h3-image] download failed: {exc}")
+        h3_status_invalidate()
+        return
+    if h3image_paths()["files_ok"]:                 # only the text encoder was missing
+        _h3image_dl_state.clear()
+        _h3image_dl_state.update(status="done", error=None)
+        push_log("[image:h3-image] downloaded and ready")
+        h3_status_invalidate()
+        return
+    # The pack goes beside the text encoder that is now on disk (_h3image_dir resolves it).
+    target = _h3image_dir()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    fetch_fn(target, push_log)
+
+
+def _h3image_install(push_log, fetch_fn=None, runner=None) -> dict:
+    """On-demand fetch of MiniMax-H3-Image (one at a time). The route has already checked the licence.
+
+    Picture-only (17 Nov 2026): the Hailuo H3 video model is NOT required. What the picture runner
+    needs is the H3 engine + venv, the shared text encoder and this pack; the text encoder (and in
+    the Mac app the engine) is fetched first when missing, then the pack."""
+    engine = _h3_engine_present()
+    if not engine and not _h3image_can_setup_engine():
         return {"ok": False,
-                "error": "MiniMax-H3-Image runs on the Hailuo H3 pack (it shares its text encoder), "
-                         "and H3 isn't fully installed yet: " + "; ".join(paths["missing"])}
-    if not h3image_supported():
+                "error": _dist.say(
+                    "MiniMax-H3-Image runs on the Hailuo H3 engine and its text encoder (not the video "
+                    f"model), and the engine isn't installed yet: in Pinokio, click '{h3_pictures_menu_text()}' "
+                    "in the Phosphene sidebar.",
+                    "MiniMax-H3-Image needs the Hailuo H3 engine, which this Mac app cannot set up yet.")}
+    if engine and not h3image_supported():
         return {"ok": False,
                 "error": _dist.say(
                     "This Hailuo H3 runner predates MiniMax-H3-Image. Run 'Update Hailuo H3 runner' from the "
@@ -17525,34 +19328,50 @@ def _h3image_install(push_log, fetch_fn=None) -> dict:
                     H3_MAC_RUNNER_BEHIND)}
     resolved = h3image_paths()
     target = resolved["dir"]
-    if resolved["files_ok"]:
+    steps = _h3image_prereq_steps()
+    if resolved["files_ok"] and not steps:
         return {"ok": True, "started": False, "already_installed": True, "dir": str(target)}
+    with H3_APP_INSTALL_LOCK:
+        video_busy = bool(H3_APP_INSTALL.get("active"))
+    if video_busy and steps:
+        return {"ok": False, "error": "Hailuo H3 is downloading right now (it brings the same text "
+                                      "encoder); MiniMax-H3-Image can be fetched when it is done. "
+                                      "A download is already active."}
     with _h3image_dl_lock:
         if _h3image_dl_state.get("status") in ("downloading", "building"):
             return {"ok": False, "error": "a MiniMax-H3-Image download is already active"}
+        plan = h3image_install_plan()
+        probe = target
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
         try:
-            target.mkdir(parents=True, exist_ok=True)
-            free_gb = shutil.disk_usage(target).free / 1e9
+            free_gb = shutil.disk_usage(probe).free / 1e9
         except OSError:
             free_gb = None
-        # What is already in the folder (a resumed or partial download) counts against the need.
-        try:
-            have_gb = sum(f.stat().st_size for f in target.rglob("*") if f.is_file()) / 1e9
-        except OSError:
-            have_gb = 0.0
-        need_gb = max(8.0, H3IMAGE_DISK_NEED_GB - have_gb)
+        need_gb = plan["need_bytes"] / 1e9
         if free_gb is not None and free_gb < need_gb:
             return {"ok": False,
                     "error": f"MiniMax-H3-Image needs about {need_gb:.0f} GB free to finish preparing "
-                             f"({H3IMAGE_DOWNLOAD_GB:g} GB download in all, converted one piece at a time). "
-                             f"This disk has {free_gb:.1f} GB free."}
+                             f"({plan['download_bytes'] / 1e9:.0f} GB download in all"
+                             + (f", {plan['text_bytes'] / 1e9:.0f} GB of it the shared H3 text encoder"
+                                if plan["text_bytes"] else "")
+                             + f", converted one piece at a time). This disk has {free_gb:.1f} GB free."}
         _h3image_dl_state.clear()
         _h3image_dl_state.update(status="downloading", error=None)
     fn = fetch_fn or _h3image_fetch_bg
-    threading.Thread(target=fn, args=(target, push_log), daemon=True, name="h3image-fetch").start()
+    if steps:
+        threading.Thread(target=_h3image_prepare_bg, args=(steps, push_log, fn, runner),
+                         daemon=True, name="h3image-fetch").start()
+    else:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        threading.Thread(target=fn, args=(target, push_log), daemon=True, name="h3image-fetch").start()
     return {"ok": True, "started": True, "dir": str(target), "repo": H3IMAGE_REPO,
             "revision": H3IMAGE_REVISION, "license": H3IMAGE_LICENSE, "credit": H3IMAGE_CREDIT,
-            "download_gb": H3IMAGE_DOWNLOAD_GB}
+            "download_gb": round(plan["download_bytes"] / 1e9, 1),
+            "steps": [k for k, *_ in steps] + ([] if resolved["files_ok"] else ["pack"])}
 
 
 
@@ -17635,7 +19454,9 @@ def h3restyle_status() -> dict:
     supported = h3restyle_supported()
     paths = h3restyle_paths()
     downloaded = bool(paths["files_ok"])
-    h3_ready = not h3_paths()["missing"]
+    # The full H3 text encoder and video model: ready-made Compact/Smallest installs hold neither.
+    _hp = h3_paths()
+    h3_ready = not _hp["missing"] and _hp.get("pack") not in ("small", "q4")
     decoder = h3restyle_decoder_ready()
     return {
         "available": bool(supported and downloaded and h3_ready and decoder),
@@ -17667,7 +19488,7 @@ def h3restyle_engine_config():
         h3restyle_script_path=str(_h3restyle_script()),
         h3restyle_engine_root=str(H3_ROOT),
         h3restyle_dit=str(dit) if dit else "",
-        h3restyle_text_dir=str(paths.get("compact_root") or ""),
+        h3restyle_text_dir=str(h3_text_paths().get("text_dir") or ""),
         h3restyle_text_config=str(paths.get("text_config") or ""),
         h3restyle_decoder=str(_h3restyle_decoder_dir()),
         h3restyle_lora=str(h3restyle_paths()["file"]),
@@ -17804,6 +19625,339 @@ def _h3restyle_install(push_log, fetch_fn=None) -> dict:
     return {"ok": True, "started": True, "dir": str(target), "repo": H3RESTYLE_REPO,
             "revision": H3RESTYLE_REVISION, "sha256": H3RESTYLE_SHA256, "bytes": H3RESTYLE_BYTES,
             "license": H3RESTYLE_LICENSE, "credit": H3RESTYLE_CREDIT, "download_gb": H3RESTYLE_DOWNLOAD_GB}
+
+
+# ---- Ming-Image-0.2-Design (inclusionAI, MIT, R&D L92) — native pure-MLX runner -----------------
+# Fetches the 18 pinned MLX weight files directly from Hugging Face (with China mirror fallback via
+# scripts/hf_source.py, exact size + SHA-256 verified) and runs them in Phosphene's own MLX venv.
+# Supports Standard (~1 MP) and High (~4 MP) across all Studio aspect ratios, native RGBA output,
+# and layer/block streaming for 16-24 GB Macs. Port folder: ports/ming-image-0-2-design.
+from scripts.ming_image import pins as _ming_pins  # noqa: E402
+from scripts.ming_image import fetch as _ming_fetch  # noqa: E402
+
+MING_DIRNAME = "ming-image-0-2-design"
+MING_REPO = _ming_pins.WEIGHTS_REPO
+MING_REVISION = _ming_pins.WEIGHTS_REVISION
+MING_UPSTREAM_REPO = _ming_pins.UPSTREAM_REPO
+MING_UPSTREAM_REVISION = _ming_pins.UPSTREAM_REVISION
+MING_TOTAL_BYTES = _ming_pins.TOTAL_BYTES
+MING_DOWNLOAD_GB = _ming_pins.DOWNLOAD_GB
+MING_DISK_NEED_GB = 36.0
+MING_STEPS = _ming_pins.DEFAULT_STEPS
+MING_MAX_REFS = 1
+MING_TIERS = {"standard": 1.0, "high": 4.0}
+MING_LICENSE = _ming_pins.LICENSE_NAME
+MING_NAME = _ming_pins.MODEL_NAME
+MING_LABEL = "Ming-Image 0.2 Design (inclusionAI)"
+MING_CREDIT = _ming_pins.CREDIT
+MING_NOTICE = _ming_pins.NOTICE
+# Measured on M4 Max 64 GB (Wave 1 T2I & Wave 2 Edit bench + fit passes, 27 Nov 2026):
+# - default llm stream (24-64 GB+, bit-identical to resident):
+#   - T2I Standard 1024: 14.30 GiB footprint (12.22 GiB MLX), 70.5 s; High 2048: 13.34 GiB MLX, 296.6 s
+#   - Edit Standard 1024 (held 24 GB): 14.82 GiB footprint (12.54 GiB MLX), 125 s (119-142 s across 6 edits)
+# - full stream (16 GB, held on 64 GB Mac):
+#   - T2I Standard 1024: 4.96 GiB footprint (2.59 GiB MLX), 81.6 s
+#   - Edit Standard 1024: 5.11 GiB footprint (2.71 GiB MLX), 163.5 s, 0.00 GiB swap growth
+#   - High 4 MP stays 24 GB+ (decode peaks 10.17 GiB MLX).
+MING_PEAK_GB = {"standard": 14.8, "high": 16.5}
+MING_LOWMEM_PEAK_GB = {"standard": 5.1, "high": 16.5}
+MING_MEASURED_ETA = {"standard": 71, "high": 297}
+MING_LOWMEM_ETA = {"standard": 82, "high": 297}
+MING_FULL_MAX_RAM_GB = 18.5
+_ming_dl_lock = threading.Lock()
+_ming_dl_state: dict = {}
+_MING_FILE_LINE = re.compile(r"^\[ming-image\]\s+\[(\d+)/(\d+)\]\s+(fetching|verified|cached)")
+
+
+def _ming_dir() -> Path:
+    env = (os.environ.get("PHOSPHENE_MING_IMAGE_DIR") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    return MODELS_DIR / MING_DIRNAME
+
+
+def _ming_python() -> Path | None:
+    import importlib.util  # noqa: PLC0415
+
+    cands = [
+        HELPER_PYTHON,
+        MLX / "env" / "bin" / "python3.11",
+        MLX / "env" / "bin" / "python3",
+        MLX / ".venv" / "bin" / "python3.11",
+        MLX / ".venv" / "bin" / "python3",
+        ROOT / "ltx-2-mlx" / "env" / "bin" / "python3.11",
+        ROOT / "ltx-2-mlx" / "env" / "bin" / "python3",
+    ]
+    for cand in cands:
+        if cand and cand.is_file():
+            return cand
+    if importlib.util.find_spec("mlx") is not None:
+        cur = Path(sys.executable)
+        if cur.is_file():
+            return cur
+    return None
+
+
+def ming_supported() -> bool:
+    return (_ming_python() is not None) and (ROOT / "scripts" / "ming_image" / "run.py").is_file()
+
+
+def ming_lowmem_mode() -> str:
+    ram = float(SYSTEM_RAM_GB or 0)
+    if ram <= 0 or ram <= MING_FULL_MAX_RAM_GB:
+        return "full"
+    return "llm"
+
+
+def ming_need_gb(tier: str = "standard") -> float:
+    t = "high" if str(tier).lower() == "high" else "standard"
+    if ming_lowmem_mode() == "full":
+        return float(MING_LOWMEM_PEAK_GB[t])
+    return float(MING_PEAK_GB[t])
+
+
+def ming_eta_sec(tier: str = "standard") -> float:
+    t = "high" if str(tier).lower() == "high" else "standard"
+    return float(MING_LOWMEM_ETA[t] if ming_lowmem_mode() == "full" else MING_MEASURED_ETA[t])
+
+
+def ming_paths() -> dict:
+    root = _ming_dir()
+    bad = _ming_fetch.verify_directory(root, check_sha=False)
+    return {"dir": root, "files_ok": not bad, "missing": bad}
+
+
+def ming_status() -> dict:
+    supported = ming_supported()
+    paths = ming_paths()
+    downloaded = bool(paths["files_ok"])
+    return {
+        "available": bool(supported and downloaded),
+        "supported": supported,
+        "downloaded": downloaded,
+        "reason": ("engine_missing" if not supported else "not_downloaded" if not downloaded else "ok"),
+        "modes": ["t2i", "edit"],
+        "max_refs": MING_MAX_REFS,
+        "steps": MING_STEPS,
+        "tiers": dict(MING_TIERS),
+        "eta_sec": {t: ming_eta_sec(t) for t in MING_TIERS},
+        "low_memory": ming_lowmem_mode(),
+        "download_gb": MING_DOWNLOAD_GB,
+        "disk_need_gb": MING_DISK_NEED_GB,
+        "repo": MING_REPO,
+        "revision": MING_REVISION,
+        "upstream_repo": MING_UPSTREAM_REPO,
+        "license": MING_LICENSE,
+        "name": MING_NAME,
+        "label": MING_LABEL,
+        "credit": MING_CREDIT,
+        "notice": MING_NOTICE,
+        "missing": list(paths["missing"]),
+        "install_available": bool(supported),
+        "installing": _ming_dl_state.get("status") == "downloading",
+        "download": dict(_ming_dl_state),
+    }
+
+
+def _ming_pro_script() -> Path | None:
+    """The sealed Ming-Image Pro worker from the Pro pack, or None on Free: beside the Studio (the Mac
+    app runs the pack as its Studio) or in the verified Pro parts folder (Pinokio). It refuses to start
+    without a valid pass for this Mac and this pack."""
+    name = "pro_ming" + ".cpython-311-darwin.so"
+    dirs = [Path(__file__).resolve().parent]
+    try:
+        import pro_parts as _parts  # noqa: PLC0415
+        found = _parts.installed()
+        if found:
+            dirs.append(Path(found))
+    except Exception:                                               # noqa: BLE001
+        pass
+    for d in dirs:
+        cand = d / name
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+    return None
+
+
+def ming_pro_speed_allowed() -> bool:
+    """True only with a valid Pro licence on this Mac AND the private runner present."""
+    return bool(pro_status().get("active")) and _ming_pro_script() is not None
+
+
+def ming_pro_speed_status() -> dict:
+    active = bool(pro_status().get("active"))
+    offered = _ming_pro_script() is not None
+    ram = float(SYSTEM_RAM_GB or 0)
+    big = ram <= 0 or ram >= 24.0
+    reason = ("pro_required" if not active else "not_in_this_install" if not offered
+              else "mac_too_small" if not big else "ok")
+    return {
+        "pro": True,
+        "pro_active": active,
+        "offered": offered,
+        "available": reason == "ok",
+        "min_ram_gb": 24,
+        "reason": reason,
+    }
+
+
+def ming_engine_config(tier: str = "standard", transparent: bool = False, pro_speed: bool = False):
+    py = _ming_python()
+    t = "high" if str(tier).lower() == "high" else "standard"
+    ram = float(SYSTEM_RAM_GB or 0)
+    cap = max(8.0, min(38.0, round(ram - max(6.0, ram / 8.0), 1))) if ram > 0 else 10.0
+    pro_script = _ming_pro_script() if (pro_speed and bool(pro_status().get("active"))) else None
+    pro_active_run = pro_script is not None and (ram <= 0 or ram >= 24.0)
+    return agent_image_engine.ImageEngineConfig(
+        kind="ming",
+        ming_python_path=str(py) if py else "",
+        ming_root_dir=str(ROOT),
+        ming_model_dir=str(_ming_dir()),
+        ming_tier=t,
+        ming_steps=MING_STEPS,
+        ming_low_memory=ming_lowmem_mode(),
+        ming_memory_gb=cap,
+        ming_wired_gb=max(6.0, round(cap - 4.0, 1)),
+        ming_transparent=bool(transparent),
+        ming_max_refs=MING_MAX_REFS,
+        ming_pro_profile=pro_active_run,
+        ming_pro_script_path=str(pro_script) if pro_active_run else "",
+        ming_pro_keep_llm=bool(pro_active_run and ram >= 48.0),
+    )
+
+
+def ming_engine_rows() -> list[dict]:
+    status = ming_status()
+    rows = []
+    for tier in ("standard", "high"):
+        engine = f"ming_{tier}_inline"
+        need = ming_need_gb(tier)
+        try:
+            fits, mac_gb = _image_engine_fit(need)
+        except Exception:                                          # noqa: BLE001
+            fits, mac_gb = True, 0
+        sec, samples = ming_eta_sec(tier), "bench-m4max-64gb"
+        observed = _IMG_ENGINE_TIMING.get(engine) or []
+        if len(observed) >= 2:
+            sec = round(sum(max(1.0, el / max(1, n)) for (n, el) in observed) / len(observed), 1)
+            samples = f"observed-{len(observed)}"
+        eta_txt = f"~{int(round(sec))} s" if sec < 90 else _h3image_eta_text(sec)
+        mp_txt = "1 MP" if tier == "standard" else "4 MP"
+        rows.append({
+            "engine": engine, "max_refs": MING_MAX_REFS, "repo_id": MING_REPO,
+            "cached": bool(status["downloaded"]), "ram_need_gb": round(float(need), 1),
+            "mac_gb_needed": int(mac_gb), "fits_mac": bool(fits), "partial": False, "partial_gb": 0,
+            "family_installed": bool(status["supported"]),
+            "download_gb": MING_DOWNLOAD_GB, "sec_per_image": sec, "cold_start_sec": 0.0,
+            "samples_source": samples, "gated": False, "megapixels": MING_TIERS[tier],
+            "version_label": f"{MING_NAME} — {tier.capitalize()} ({mp_txt}, {eta_txt})",
+            "license": MING_LICENSE, "label": MING_LABEL, "credit": MING_CREDIT,
+            "ming_reason": status["reason"], "installing": bool(status["installing"]),
+            "install_error": (status["download"] or {}).get("error"),
+            "install_step": (status["download"] or {}).get("step"),
+            "install_file": (status["download"] or {}).get("file"),
+            "install_files": (status["download"] or {}).get("files"),
+        })
+    return rows
+
+
+def _ming_sidecar_credit() -> dict:
+    return {
+        "model": f"{MING_REPO}@{MING_REVISION[:7]}",
+        "ming_design": {
+            "repo": MING_REPO, "revision": MING_REVISION,
+            "upstream_repo": MING_UPSTREAM_REPO, "upstream_revision": MING_UPSTREAM_REVISION,
+            "license": MING_LICENSE, "credit": MING_CREDIT, "notice": MING_NOTICE,
+        },
+    }
+
+
+def _ming_available() -> bool:
+    try:
+        return bool(ming_status()["available"])
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def _ming_fetch_bg(target_dir: Path, push_log, runner=None) -> None:
+    py = _ming_python()
+    cmd = [str(py), "-m", "scripts.ming_image.fetch", "--dir", str(target_dir)]
+    env = {k: v for k, v in _h3_v13_fetch_env().items() if not k.startswith("Malloc")}
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{ROOT}:{prev_pp}" if prev_pp else str(ROOT)
+    proc = None
+    try:
+        push_log(f"[image:ming] fetching {MING_REPO} @ {MING_REVISION[:7]} (~{MING_DOWNLOAD_GB:g} GB, {MING_LICENSE})")
+        proc = (runner or subprocess.Popen)(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
+        tail: list[str] = []
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    tail = (tail + [line])[-6:]
+                    _ming_dl_state.update(step=line[:160])
+                    m = _MING_FILE_LINE.match(line)
+                    if m:
+                        _ming_dl_state.update(file=int(m.group(1)), files=int(m.group(2)), status="downloading")
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(" | ".join(tail) or f"fetch exited with {rc}")
+        _ming_dl_state.clear()
+        _ming_dl_state.update(status="done", error=None)
+        push_log("[image:ming] downloaded and ready")
+    except Exception as exc:                                       # noqa: BLE001
+        _ming_dl_state.clear()
+        _ming_dl_state.update(status="error", error=str(exc)[:400])
+        push_log(f"[image:ming] download failed: {exc}")
+    finally:
+        if proc is not None and getattr(proc, "stdout", None) is not None:
+            try:
+                proc.stdout.close()
+            except Exception:                                      # noqa: BLE001
+                pass
+        try:
+            h3_status_invalidate()
+        except Exception:                                          # noqa: BLE001
+            pass
+
+
+def _ming_install(push_log, fetch_fn=None) -> dict:
+    if not ming_supported():
+        return {"ok": False, "error": "Ming-Image 0.2 Design needs the Phosphene MLX runtime. Finish setup first."}
+    resolved = ming_paths()
+    target = resolved["dir"]
+    if resolved["files_ok"]:
+        return {"ok": True, "started": False, "already_installed": True, "dir": str(target)}
+    with _ming_dl_lock:
+        if _ming_dl_state.get("status") == "downloading":
+            return {"ok": False, "error": "a Ming-Image 0.2 Design download is already active"}
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            free_gb = shutil.disk_usage(target).free / 1e9
+        except OSError:
+            free_gb = None
+        try:
+            have_gb = sum(f.stat().st_size for f in target.rglob("*") if f.is_file()) / 1e9
+        except OSError:
+            have_gb = 0.0
+        need_gb = max(4.0, MING_DISK_NEED_GB - have_gb)
+        if free_gb is not None and free_gb < need_gb:
+            return {"ok": False,
+                    "error": f"Ming-Image 0.2 Design needs about {need_gb:.0f} GB free "
+                             f"({MING_DOWNLOAD_GB:g} GB download in all). This disk has {free_gb:.1f} GB free."}
+        _ming_dl_state.clear()
+        _ming_dl_state.update(
+            status="downloading",
+            file=0,
+            files=len(_ming_pins.PINNED_FILES) + len(_ming_pins.EDIT_OUTPUT_FILES),
+            error=None,
+        )
+    fn = fetch_fn or _ming_fetch_bg
+    threading.Thread(target=fn, args=(target, push_log), daemon=True, name="ming-fetch").start()
+    return {"ok": True, "started": True, "dir": str(target), "repo": MING_REPO,
+            "revision": MING_REVISION, "license": MING_LICENSE, "credit": MING_CREDIT,
+            "download_gb": MING_DOWNLOAD_GB}
 
 
 # ---- lightx2v v1.3 (Best at High) — resolver, argv, status, fetch ------------
@@ -18469,7 +20623,19 @@ def _h3_lora_target_modules() -> set[str] | None:
     for root in _h3_model_roots():
         dit = root / "deepbeep-pruned-bf16" / H3_DIT_FILENAME
         if not dit.is_file():
-            continue
+            # A Q8-only install (master removed after the build): the pack's
+            # index names the same 474 `.weight` modules as the master, measured
+            # on the shipped pair 17 Nov 2026 (quantized linears keep `.weight`
+            # beside their `.scales` / `.biases`).
+            idx = root / H3_DIT_Q8_DIRNAME / "model.safetensors.index.json"
+            if not _h3_holds_dit(root) or not idx.is_file():
+                continue
+            try:
+                keys = (json.loads(idx.read_text(encoding="utf-8")).get("weight_map") or {})
+            except (OSError, ValueError, AttributeError) as exc:
+                raise RuntimeError(
+                    f"could not inspect the installed H3 transformer ({exc}).")
+            return {key[: -len(".weight")] for key in keys if key.endswith(".weight")}
         try:
             header = read_tensor_header(dit)
         except (LoraCompatibilityError, OSError, ValueError) as exc:
@@ -19423,6 +21589,35 @@ def _h3_lowmem_small_mac(cmd: list[str], ram_gb: float | None = None) -> bool:
     return "--low-memory" in cmd and 0 < ram < H3_MIN_RAM_GB_Q8
 
 
+def _h3_cmd_lowmem_retry(cmd: list[str]) -> list[str]:
+    """Rewrite an H3 runner argv for a one-shot streamed retry after a resident
+    Metal out-of-memory failure (H75): force `--low-memory on` while keeping
+    the requested decoder and all picture-generation settings unchanged."""
+    out = list(cmd)
+    if "--low-memory" in out:
+        i = out.index("--low-memory")
+        if i + 1 < len(out):
+            out[i + 1] = "on"
+        else:
+            out.append("on")
+    else:
+        out += ["--low-memory", "on"]
+    return out
+
+
+def _h3_oom_can_retry_lowmem(cmd: list[str], job: dict, streamable: bool) -> bool:
+    """Whether a Metal OOM on attempt 0 should retry once in `--low-memory on`."""
+    if not streamable or not _h3_runner_has_flag("--low-memory"):
+        return False
+    if job.get("cancel_requested") or job.get("mem_mode") == "lowmem":
+        return False
+    if "--low-memory" in cmd:
+        i = cmd.index("--low-memory")
+        if i + 1 < len(cmd) and cmd[i + 1] == "on":
+            return False
+    return True
+
+
 def h3_supports_tae_draft() -> bool:
     """Whether the INSTALLED runner accepts `--draft-decode` (TAE fast decode).
 
@@ -19906,6 +22101,8 @@ def h3_status() -> dict:
         "h3image": h3image_status(),
         # Restyle a picture on H3 (Images lane, R&D L55). Same shape, one more rung (the P-H3-Image decoder).
         "h3restyle": h3restyle_status(),
+        # Ming-Image-0.2-Design (Images lane, R&D L92, MIT).
+        "ming": ming_status(),
         # Pika H3 Flex — a Speed choice of its own. Same three-cause shape.
         "flex": (h3_flex_status() if available else
                  {"available": False, "supported": False, "downloaded": False,
@@ -19935,6 +22132,9 @@ def h3_status() -> dict:
         # offering a choice the dispatch will not honour (h3_dit_choice).
         "bf16_fits": SYSTEM_RAM_GB >= H3_MIN_RAM_GB,
         "min_ram_gb_q8": h3_q8_floor_gb(),
+        # The one-time "free 41 GB" offer, its progress, and the explicit
+        # full-engine re-download once the source is gone (smaller installs).
+        "source_retire": h3_source_retire_status(),
         "dit_choice": (lambda _c, _p: {
             "kind": _c[0],
             "q8_pack": str(_c[1]) if _c[1] else None,
@@ -19992,8 +22192,18 @@ def h3_status() -> dict:
         "default_upscale": H3_UPSCALE_DEFAULT,
         "modes": list(H3_MODES),
         "size_note": h3_size_note(),
+        "sizes": h3_size_facts(),
+        # Hailuo H3 small pack: which install renders (h3_pack_choice), the pack's state and
+        # picture policy, and the one-file text encoder download behind the picture refusal.
+        "pack": h3_pack_choice(),
+        "small_pack": _h3_small_status(),
+        "text_encoder_download": h3_text_encoder_dl_status(),
         # The Mac app's in-app download (None in Pinokio, which installs from its sidebar).
         "app_install": app_install,
+        # Switch an old big install to the small pack (None when it is not offered here).
+        "small_switch": h3_small_switch_status() if h3_small_offered() else None,
+        # Every pack this Mac could move to (Compact "q4", Smallest "small"), with its own sizes.
+        "switches": h3_switch_statuses(),
     }
 
 
@@ -20046,13 +22256,22 @@ def h3_status() -> dict:
 #                 tint only — never a repaint.
 #   state         "ready" | "announced". An announced engine renders as an
 #                 inert "soon" chip and can never be selected.
+    can_app_install = bool(app_install and app_install.get("supported") and app_install.get("ram_ok"))
     if _dist.is_mac_app() and not available and paths["weights_ok"]:
-        # The weights are here and the runtime is not (yet): in the Mac app the
-        # app builds it (see app_h3_prep). Never a repair story, never paths.
-        result.update({"repairable": False, "venv_broken": False, "missing": [],
-                       "reason": "preparing", "preparing": True,
-                       "prep_state": app_h3_prep(), "root": "", "models": "",
-                       "ram_note": ""})
+        prep = app_h3_prep()
+        # Only hold the chip as inert "getting ready" while background prep is
+        # actually building (or in-app install is unavailable). Otherwise keep
+        # the install card clickable so the user can monitor or finish setup.
+        if not can_app_install or (prep == "building" and not app_install.get("active")):
+            result.update({"repairable": False, "venv_broken": False, "missing": [],
+                           "reason": "preparing", "preparing": True,
+                           "prep_state": prep, "root": "", "models": "",
+                           "ram_note": ""})
+        else:
+            result.update({"repairable": bool(needs_q8_dit and not paths["missing"]),
+                           "venv_broken": False, "missing": [],
+                           "preparing": False, "prep_state": prep,
+                           "root": "", "models": ""})
     else:
         result["preparing"] = False
     _H3_STATUS_CACHE = (time.time(), result)
@@ -20570,6 +22789,9 @@ def _music_install_kill(pgid: int, grace: float = 8.0) -> None:
 def _music_install_thread() -> None:
     env = _music_install_env()
     error = None
+    from scripts.pinokio.music_fetch import PACK_BYTES as _music_pack_bytes
+    DL_STEPS.start("music", "music", _music_pack_bytes, min(_music_install_bytes(), _music_pack_bytes))
+    dl_next_look = time.time() + DL_STEP_POLL_S
     for idx, (key, label, _w, command) in enumerate(MUSIC_INSTALL_STEPS):
         if _MUSIC_INSTALL_STOP.is_set():
             break
@@ -20602,6 +22824,9 @@ def _music_install_thread() -> None:
                     with MUSIC_INSTALL_LOCK:
                         MUSIC_INSTALL["log"].append(line[:300])
                         MUSIC_INSTALL["last_line"] = line[:300]
+                    if time.time() >= dl_next_look:
+                        dl_next_look = time.time() + DL_STEP_POLL_S
+                        DL_STEPS.progress("music", music_install_status().get("percent"))
             rc = proc.wait()
         finally:
             with MUSIC_INSTALL_LOCK:
@@ -20639,6 +22864,7 @@ def _music_install_thread() -> None:
         MUSIC_INSTALL.update(active=False, finished_ts=time.time(), pgid=None,
                              state="stopped" if stopped else "done" if ok else "failed",
                              error=None if (stopped or ok) else error)
+    DL_STEPS.finish("music", "cancelled" if stopped else "ok" if ok else "failed")
     push("[music-install] " + ("stopped — Install again resumes where it left off" if stopped
                                else "done — Audio → Compose is ready" if ok else f"failed: {error}"))
 
@@ -21447,6 +23673,9 @@ def _speech_install_thread() -> None:
     env = _music_install_env()   # Pinokio's tool folders in front of PATH (uv)
     env = {k: v for k, v in env.items() if k not in speech_engine.ENV_STRIP}
     error = None
+    from scripts.speech.speech_fetch import PACK_BYTES as _speech_pack_bytes
+    DL_STEPS.start("voice", "voice", _speech_pack_bytes, min(_speech_install_bytes(), _speech_pack_bytes))
+    dl_next_look = time.time() + DL_STEP_POLL_S
     for idx, (key, label, _w, command) in enumerate(SPEECH_INSTALL_STEPS):
         if _SPEECH_INSTALL_STOP.is_set():
             break
@@ -21479,6 +23708,9 @@ def _speech_install_thread() -> None:
                     with SPEECH_INSTALL_LOCK:
                         SPEECH_INSTALL["log"].append(line[:300])
                         SPEECH_INSTALL["last_line"] = line[:300]
+                    if time.time() >= dl_next_look:
+                        dl_next_look = time.time() + DL_STEP_POLL_S
+                        DL_STEPS.progress("voice", speech_install_status().get("percent"))
             rc = proc.wait()
         finally:
             with SPEECH_INSTALL_LOCK:
@@ -21510,6 +23742,7 @@ def _speech_install_thread() -> None:
         SPEECH_INSTALL.update(active=False, finished_ts=time.time(), pgid=None,
                               state="stopped" if stopped else "done" if ok else "failed",
                               error=None if (stopped or ok) else error)
+    DL_STEPS.finish("voice", "cancelled" if stopped else "ok" if ok else "failed")
     push("[speech-install] " + ("stopped — Install again resumes where it left off" if stopped
                                 else "done — Audio → Speech is ready" if ok else f"failed: {error}"))
 
@@ -21778,7 +24011,8 @@ ENGINES: tuple[dict, ...] = (
         # under it carries its own label in the markup.
         "strip_label": "Quality",
         "install_card": "openH3InstallCard",
-        "install_size": "~75 GB",
+        # From the size manifest, never typed (owner, 29 Nov 2026).
+        "install_size": f"~{h3_video_download_gb():.0f} GB",
         "state": "ready",
     },
     {
@@ -21831,8 +24065,8 @@ ENGINES: tuple[dict, ...] = (
          "capability": "images.qwen_edit"},
         {"id": "ideogram4", "label": "Ideogram 4", "sublabel": "typography",
          "tagline": "words in the picture, placed where you want them: posters, titles, layouts",
-         "mark": "eng-mark-img-ideogram", "accent": "#FF8A3D",
-         "accent_dim": "rgba(255,138,61,0.14)", "accent_soft": "rgba(255,138,61,0.42)",
+         "mark": "eng-mark-img-ideogram", "accent": "#FF5FB4",
+         "accent_dim": "rgba(255,95,180,0.14)", "accent_soft": "rgba(255,95,180,0.42)",
          "modes": ("t2i", "edit"), "serves_label": "Text and Edit",
          "image_engines": ("ideogram4_inline",), "capability": "images.ideogram4"},
         {"id": "p_h3_image", "label": "P-H3-Image", "sublabel": "exact text",
@@ -21851,11 +24085,18 @@ ENGINES: tuple[dict, ...] = (
          "capability": "images.h3_image"},
         {"id": "h3_restyle", "label": "Restyle", "sublabel": "same scene, new style",
          "tagline": "your picture back in the style you name (clay, flat vector, pixel art, felt), on MiniMax H3",
-         "mark": "eng-mark-img-h3r", "accent": "#F5A623",
-         "accent_dim": "rgba(245,166,35,0.14)", "accent_soft": "rgba(245,166,35,0.42)",
+         "mark": "eng-mark-img-h3r", "accent": "#D58CFF",
+         "accent_dim": "rgba(213,140,255,0.14)", "accent_soft": "rgba(213,140,255,0.42)",
          "modes": ("edit",), "serves_label": "Edit", "preview": True,
          "image_engines": ("h3restyle_inline",),
          "capability": "images.h3_restyle"},
+        {"id": "ming_design", "label": "Ming-Image 0.2 Design", "sublabel": "UI, posters & RGBA",
+         "tagline": "visual design, web UI, posters, picture editing, clean text, and transparent RGBA generation",
+         "mark": "eng-mark-img-ming", "accent": "#5B8CFF",
+         "accent_dim": "rgba(91,140,255,0.14)", "accent_soft": "rgba(91,140,255,0.42)",
+         "modes": ("t2i", "edit"), "serves_label": "Text and Edit", "preview": True,
+         "image_engines": ("ming_standard_inline", "ming_high_inline"),
+         "capability": "images.ming_design"},
     )),
     # ---- Flux Video ---------------------------------------------------------
     # Weights are announced, not released. The entry is real (and rendered as
@@ -22563,6 +24804,9 @@ def _analytics_clean_props(props: dict) -> dict:
                        # would spoof the address the GeoIP step reads and a
                        # stray "$geoip_city_name" would invent a location.
                        # Ours are spread in _analytics_post, after this pass.
+        if k in m5_receipts.PREFIXES.values():
+            out[k] = m5_receipts.clean(val)
+            continue
         if isinstance(val, bool) or isinstance(val, int) or isinstance(val, float):
             out[k] = val
         elif isinstance(val, str):
@@ -23075,7 +25319,7 @@ H3_APP_FETCH_SCRIPT = ROOT / "scripts" / "pinokio" / "h3_app_fetch.py"
 H3_APP_INSTALL_FILE = "h3_app_install.json"
 H3_APP_INSTALL_STEPS = (
     ("runner", "Setting up the Hailuo H3 engine", 3),
-    ("weights", "Downloading the model (~75 GB)", 86),
+    ("weights", "Downloading the model files", 86),
     ("tae", "Downloading the draft decoder", 1),
     ("compact", "Building the compact engine (about 5 minutes, no download)", 10),
 )
@@ -23101,7 +25345,12 @@ def _h3_app_fetch_present() -> bool:
 def h3_app_install_supported() -> bool:
     """The Mac app, with the runner this Studio pins measured for a download
     (h3_app_runner.sh) and the fetcher present."""
-    if not h3_app_runner_enabled():
+    # The explicit chooser uses this pinned installer in Pinokio too. The
+    # automatic runner updater remains Mac-only (h3_app_runner_enabled).
+    if _dist.is_mac_app():
+        if not h3_app_runner_enabled():
+            return False
+    elif sys.platform != "darwin" or os.environ.get("LTX_H3_ROOT", "").strip():
         return False
     if not (_h3_app_fetch_present() and H3_APP_RUNNER_SCRIPT.is_file()):
         return False
@@ -23120,14 +25369,34 @@ def h3_app_install_ram_ok() -> bool:
 def h3_app_install_plan(force: bool = False) -> dict:
     """What is left to download and the disk it needs (cached 2 s; /status polls)."""
     now = time.time()
+    small = h3_app_install_option()
+    small = small if small in H3_READY_OPTIONS else None
+    if not force and small != _H3_APP_PLAN_CACHE.get("small"):
+        force = True
     if not force and _H3_APP_PLAN_CACHE["plan"] is not None and now - _H3_APP_PLAN_CACHE["ts"] < 2.0:
         return _H3_APP_PLAN_CACHE["plan"]
     try:
-        plan = _h3_app_fetch_mod().plan(H3_MODELS)
+        f = _h3_app_fetch_mod()
+        if small == "q4":
+            plan = f.plan(H3_MODELS, components=f.OPTIONS["q4"])
+        elif small:
+            plan = f.plan(H3_MODELS, components=f.OPTIONS[H3_SMALL_OPTION], gemma_dir=h3_gemma_dir())
+        else:
+            plan = f.plan(H3_MODELS, stream=h3_app_stream_wanted())
     except Exception as exc:                                       # noqa: BLE001
         plan = {"error": str(exc)[:200]}
-    _H3_APP_PLAN_CACHE.update(ts=now, plan=plan)
+    _H3_APP_PLAN_CACHE.update(ts=now, plan=plan, small=small)
     return plan
+
+
+def h3_app_stream_wanted() -> bool:
+    """Build the compact engine WHILE downloading (29 Nov 2026): the 41.4 GB full-precision
+    source is fetched piece by piece and never sits on disk, so a first install needs about
+    60 GB free instead of about 100 GB, and no "Free 41 GB" offer follows. Every Mac renders
+    the compact engine by default (h3_dit_choice); only Settings' full engine ("bf16") keeps
+    the source, so that choice downloads it as a file, as before. h3_app_fetch.py decides
+    the rest per folder (a source already part-downloaded continues as a file)."""
+    return str(get_settings().get("h3_dit") or "auto").strip().lower() != "bf16"
 
 
 def _h3_app_install_record(**kw) -> None:
@@ -23151,6 +25420,177 @@ def _h3_app_install_wanted() -> bool:
         return False
 
 
+# ---- The H3 small pack download (29 Nov 2026) ---------------------------------------
+# The download option the person picked on the first-run page / Models page (h3_option on
+# POST /models/choices) or on the H3 card (option on POST /h3/app-install) is kept in
+# state/h3_app_install.json, so Resume and the restart-resume continue the same download.
+# "small" = h3_app_fetch.py --option small: the ready-made Q6 model + text adapter from
+# scripts/pinokio/h3_small_pack.json, the LTX-2.5 text encoder fetched only when it is not on
+# the Mac, and no compact build step after. Any other option (compact, full) = today's path.
+H3_SMALL_OPTION = "small"
+#: Compact (30 Nov 2026): h3_app_fetch.py --option q4, the same Q6 model + the 4-bit H3 text
+#: encoder, no Gemma, no build step. "small" and "q4" are the two ready-made packs.
+H3_Q4_OPTION = "q4"
+H3_READY_OPTIONS = ("small", "q4")
+H3_APP_OPTIONS = ("small", "q4", "compact", "full")
+#: Free space Compact must leave beyond its own need to be pre-selected over Smallest on a
+#: 24-48 GB Mac (owner, 30 Nov 2026: "the default should be based on what computer they have
+#: and how much space they have"). model_choices.H3_PACK_HEADROOM is the same number.
+H3_PACK_HEADROOM_BYTES = 10 * 10**9
+
+
+def h3_app_install_option() -> str | None:
+    """The H3 download this Mac does: the option picked last (recorded), else the h3_pack
+    setting where the small pack is offered (auto/small = the small pack, the same rule the
+    first-run page's sizes follow, model_choices._h3_pick), except when today's big download is
+    already on disk or under way (it carries on as it was)."""
+    try:
+        v = json.loads((STATE_DIR / H3_APP_INSTALL_FILE).read_text(encoding="utf-8")).get("option")
+    except (OSError, ValueError, AttributeError):
+        v = None
+    if v in H3_APP_OPTIONS:
+        return v
+    small_ok, q4_ok = h3_small_offered(), h3_q4_offered()
+    if not small_ok and not q4_ok:
+        return None
+    pref = str(get_settings().get("h3_pack") or "auto").strip().lower()
+    if pref == "small" and small_ok:
+        return H3_SMALL_OPTION
+    if pref == "q4" and q4_ok:
+        return H3_Q4_OPTION
+    if pref == "full" or _h3_big_download_started():
+        return None
+    return h3_auto_option()
+
+
+def h3_auto_option() -> str | None:
+    """The ready-made pack a Mac downloads when nothing was picked: the same rule as the first
+    page's pre-selection (model_choices.h3_default_pack), from this Mac's memory and the free
+    space on the H3 drive. 60 GB and up keep Full quality (None) when it fits, else Compact."""
+    small_ok, q4_ok = h3_small_offered(), h3_q4_offered()
+    over = 18 * 10**9  # 15 GB chooser reserve + 3 GB runtime headroom (matches model_choices)
+    try:
+        f = _h3_app_fetch_mod()
+        at = Path(f.layout(H3_MODELS))
+        while not at.exists() and at != at.parent:
+            at = at.parent
+        free = free_bytes_at(at)
+    except Exception:                                              # noqa: BLE001
+        free = None
+    if float(SYSTEM_RAM_GB or 0) >= H3_MIN_RAM_GB - 0.5:
+        if q4_ok and free is not None:
+            try:
+                full_need = int(f.plan(H3_MODELS, stream=h3_app_stream_wanted()).get("need_bytes") or 0)
+                if full_need and free < full_need + over:
+                    return H3_Q4_OPTION
+            except Exception:                                      # noqa: BLE001
+                pass
+        return None
+    if not q4_ok:
+        return H3_SMALL_OPTION if small_ok else None
+    if not small_ok:
+        return H3_Q4_OPTION
+    if free is None:
+        return H3_Q4_OPTION
+    try:
+        need = int(f.plan(H3_MODELS, components=f.OPTIONS["q4"]).get("need_bytes") or 0)
+    except Exception:                                              # noqa: BLE001
+        return H3_Q4_OPTION
+    # f.plan() already includes its 3 GB margin; add the 15 GB chooser reserve + 10 GB headroom
+    return H3_Q4_OPTION if free >= need + 15 * 10**9 + H3_PACK_HEADROOM_BYTES else H3_SMALL_OPTION
+
+
+def _h3_big_download_started() -> bool:
+    try:
+        lay = Path(_h3_app_fetch_mod().layout(H3_MODELS))
+    except Exception:                                              # noqa: BLE001
+        return False
+    for rel in ("deepbeep-pruned-bf16", "h3-dit-q8", ".h3-stream",
+                "ddalcu-q8/text_encoder.safetensors", "ddalcu-q8/text_encoder.safetensors.part"):
+        if (lay / rel).exists():
+            return True
+    return False
+
+
+def h3_app_install_set_option(option: str | None) -> bool:
+    """Remember the chosen download option (False when it is unknown or not offered)."""
+    option = (option or "").strip().lower() or None
+    if option is not None and option not in H3_APP_OPTIONS:
+        return False
+    if option == H3_SMALL_OPTION and not h3_small_offered():
+        return False
+    if option == H3_Q4_OPTION and not h3_q4_offered():
+        return False
+    _h3_app_install_record(option=option)
+    _H3_APP_PLAN_CACHE["plan"] = None
+    return True
+
+
+def h3_small_hosted() -> bool:
+    """The small pack option exists for download (its config says hosted, or a stand-in is set)."""
+    try:
+        import install_components
+        spec = next((o for o in (install_components.load().get("options") or {}).get("h3_video", ())
+                     if o.get("id") == H3_SMALL_OPTION), None)
+        return bool(spec) and install_components.option_hosted(spec)
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def h3_q4_offered() -> bool:
+    """Compact is hosted (the same pack config as the small pack) and this Mac has its floor
+    (16 GB; no top)."""
+    if not h3_small_hosted():
+        return False
+    try:
+        cfg = (_h3_app_fetch_mod().small_config().get("q4") or {})
+        if not cfg:
+            return False
+        lo, hi = float(cfg.get("ram_gb_min") or 16), cfg.get("ram_gb_max")
+    except Exception:                                              # noqa: BLE001
+        return False
+    ram = float(SYSTEM_RAM_GB or 0)
+    return lo <= ram + 0.5 and (hi is None or ram <= float(hi) + 0.5)
+
+
+def h3_small_offered() -> bool:
+    """Hosted, and this Mac is one the small pack is for (16-48 GB)."""
+    if not h3_small_hosted():
+        return False
+    try:
+        cfg = _h3_app_fetch_mod().small_config()
+        lo, hi = float(cfg.get("ram_gb_min") or 16), float(cfg.get("ram_gb_max") or 48)
+    except Exception:                                              # noqa: BLE001
+        lo, hi = 16.0, 48.0
+    return lo <= float(SYSTEM_RAM_GB or 0) + 0.5 and float(SYSTEM_RAM_GB or 0) <= hi + 0.5
+
+
+def h3_gemma_dir() -> Path:
+    """The ONE LTX-2.5 text encoder folder (required_files.json gemma4_25), shared with LTX-2.5."""
+    repo = next((r for r in _repos() if r.get("key") == "gemma4_25"), None)
+    return repo_dir(repo) if repo else MODELS_DIR / "gemma4-12b-ltx25-q4"
+
+
+def h3_small_ready() -> bool:
+    """Every small-pack file checked, the marker written, and the LTX-2.5 text encoder complete."""
+    try:
+        return bool(_h3_app_fetch_mod().small_pack_ready(H3_MODELS, h3_gemma_dir()))
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def h3_q4_ready() -> bool:
+    """Every Compact file checked (Q6 marker, the 4-bit encoder, tokenizer files, decoders)."""
+    try:
+        return bool(_h3_app_fetch_mod().q4_pack_ready(H3_MODELS))
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def h3_option_ready(option: str | None) -> bool:
+    return h3_q4_ready() if option == H3_Q4_OPTION else h3_small_ready()
+
+
 def h3_app_install_status() -> dict:
     """The card's whole state: offered or not, progress, sizes, disk, the last error."""
     with H3_APP_INSTALL_LOCK:
@@ -23172,6 +25612,10 @@ def h3_app_install_status() -> dict:
             s[k] = plan[k]
     s["weights_complete"] = bool(plan.get("complete"))
     s["resumable"] = bool(plan.get("done_bytes")) and not plan.get("complete")
+    s["option"] = h3_app_install_option()
+    s["small"] = {"offered": h3_small_offered(), "ready": h3_small_ready(),
+                  "gemma_shared": bool((plan.get("gemma") or {}).get("complete"))}
+    s["q4"] = {"offered": h3_q4_offered(), "ready": h3_q4_ready()}
     s["wanted"] = _h3_app_install_wanted()
     if s.get("active"):
         weights = [w for _, _, w in H3_APP_INSTALL_STEPS]
@@ -23185,39 +25629,67 @@ def h3_app_install_status() -> dict:
     return s
 
 
+def _h3_install_runner_script() -> Path:
+    # Both video and picture-only installs must leave a checkout their host
+    # knows how to update: a git tree in Pinokio, the pinned archive in the app.
+    return (H3_APP_RUNNER_SCRIPT if _dist.is_mac_app()
+            else ROOT / "scripts" / "pinokio" / "h3_choice_runner.sh")
+
+
 def _h3_app_install_commands() -> dict:
     py = shlex.quote(sys.executable)
     root = shlex.quote(str(ROOT))
     h3d = shlex.quote(str(H3_ROOT))
     models = shlex.quote(str(H3_MODELS))
     tae = shlex.quote(str(_h3_app_fetch_mod().layout(H3_MODELS) / "tae" / "taeh3.safetensors"))
+    runner = _h3_install_runner_script()
+    # The small pack: its own rows, the shared LTX-2.5 text encoder folder, no streamed build.
+    _opt = h3_app_install_option()
+    small_args = (f"--option small --gemma-dir {shlex.quote(str(h3_gemma_dir()))}"
+                  if _opt == H3_SMALL_OPTION else "--option q4" if _opt == H3_Q4_OPTION else "")
     return {
-        "runner": f"/bin/bash {shlex.quote(str(H3_APP_RUNNER_SCRIPT))} {root}",
+        "runner": f"/bin/bash {shlex.quote(str(runner))} {root}",
         # Run as an import from ROOT (cwd), so a compiled Pro copy runs the same way.
         "weights": (f"{py} -u -c 'import sys; from scripts.pinokio.h3_app_fetch import main; "
-                    f"sys.exit(main())' --root {models}"),
+                    f"sys.exit(main())' --root {models} "
+                    + (small_args or (f"--engine {h3d}" if h3_app_stream_wanted() else "--no-stream"))),
         "tae": f"{py} -u {shlex.quote(str(ROOT / 'scripts' / 'pinokio' / 'h3_fetch_tae.py'))} {tae}",
         "compact": f"cd {h3d} && /bin/bash {shlex.quote(str(ROOT / 'scripts' / 'pinokio' / 'h3_build_q8.sh'))} {root}",
     }
 
 
-def h3_app_install_start(kind: str = "install") -> tuple[int, dict]:
-    """Start (or resume) the in-app download. Returns (http_status, body)."""
+def h3_app_install_start(kind: str = "install", option: str | None = None) -> tuple[int, dict]:
+    """Start (or resume) the in-app download. Returns (http_status, body). `option` = the
+    download option picked (small / compact / full); None keeps the one already chosen."""
     if not h3_app_install_supported():
-        return 400, {"error": "Downloading Hailuo H3 from here needs the Phosphene Mac app."}
+        return 400, {"error": "The pinned Hailuo H3 installer is unavailable in this setup."}
     if not h3_app_install_ram_ok():
         return 400, {"error": f"Hailuo H3 needs at least {H3_MIN_RAM_GB_LOWMEM:.0f} GB of unified memory; "
                               f"this Mac reports {SYSTEM_RAM_GB:.0f} GB. The rest of Phosphene is unaffected."}
+    if option is not None and not h3_app_install_set_option(option):
+        return 400, {"error": "That Hailuo H3 download is not offered on this Mac."}
+    _opt = h3_app_install_option()
+    small = _opt in H3_READY_OPTIONS
+    if small:
+        if not (h3_q4_offered() if _opt == H3_Q4_OPTION else h3_small_offered()):
+            return 400, {"error": "That Hailuo H3 pack is not available for download yet."}
+        # The same H3 licence screen as every H3 download, whoever starts it.
+        refusal = licence_refusal_for("h3")
+        if refusal:
+            return 451, refusal
+        if h3_option_ready(_opt):
+            return 200, {"ok": True, "nothing_to_do": True}
     # Files alone are not "nothing to do": a 16-59 GB Mac also needs the compact engine built.
     # Otherwise the failed card's "Finish setting up Hailuo H3" button built nothing (APHDSAA9).
-    if h3_available() and not h3_ram_verdict().get("needs_q8_dit"):
+    elif h3_available() and not h3_ram_verdict().get("needs_q8_dit"):
         return 200, {"ok": True, "nothing_to_do": True}
     plan = h3_app_install_plan(force=True)
     if plan.get("error"):
         return 500, {"error": "Could not read the Hailuo H3 download plan: " + plan["error"]}
     if not plan.get("enough_space"):
+        what = "download" if small else "download and its compact engine"
         return 409, {"error": (f"Hailuo H3 needs {plan['need_bytes'] / 1e9:.0f} GB free for the rest of the "
-                               f"download and its compact engine; this disk has {plan['free_bytes'] / 1e9:.0f} GB. "
+                               f"{what}; this disk has {plan['free_bytes'] / 1e9:.0f} GB. "
                                "Free some space, then try again."), "disk": True}
     with H3_APP_INSTALL_LOCK:
         if H3_APP_INSTALL.get("active"):
@@ -23265,11 +25737,19 @@ def _h3_app_install_thread() -> None:
     env = _h3_app_install_env()
     cmds = _h3_app_install_commands()
     error = None
+    _plan = h3_app_install_plan()
+    DL_STEPS.start("h3", "h3", _plan.get("total_bytes") or 0, _plan.get("done_bytes") or 0)
+    dl_next_look = time.time() + DL_STEP_POLL_S
     for idx, (key, label, _w) in enumerate(H3_APP_INSTALL_STEPS):
         if _H3_APP_INSTALL_STOP.is_set():
             break
-        if key == "compact" and _h3_q8_dit_dir() is not None:
+        # A pack the streamed download just finished is complete but not yet validated in
+        # a fresh process: h3_build_q8.sh does that (and writes .built_ok), so only a
+        # VALIDATED pack skips the step.
+        if key == "compact" and (_q8 := _h3_q8_dit_dir()) is not None and _h3_q8_pack_validated(_q8):
             continue
+        if key == "compact" and h3_app_install_option() in H3_READY_OPTIONS:
+            continue                                # the ready-made packs: nothing to build
         with H3_APP_INSTALL_LOCK:
             H3_APP_INSTALL.update(step_index=idx, step_key=key, step_label=label)
             H3_APP_INSTALL["log"].append(f"— {label}")
@@ -23277,7 +25757,11 @@ def _h3_app_install_thread() -> None:
         tail: list[str] = []
         result_word = ""
         try:
-            proc = subprocess.Popen(["/bin/bash", "-c", cmds[key]], cwd=str(ROOT), env=env,
+            # Built when the step starts, not when the install did: the weights step reads
+            # Settings' engine choice (streamed compact build, or the full engine's master as
+            # a file), and a choice saved just after Download was pressed must count.
+            cmd = _h3_app_install_commands()[key] if key == "weights" else cmds[key]
+            proc = subprocess.Popen(["/bin/bash", "-c", cmd], cwd=str(ROOT), env=env,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, bufsize=1,
                                     errors="replace", start_new_session=True)
@@ -23305,6 +25789,12 @@ def _h3_app_install_thread() -> None:
                     with H3_APP_INSTALL_LOCK:
                         H3_APP_INSTALL["log"].append(line[:300])
                         H3_APP_INSTALL["last_line"] = line[:300]
+                    if time.time() >= dl_next_look:
+                        dl_next_look = time.time() + DL_STEP_POLL_S
+                        try:
+                            DL_STEPS.progress("h3", h3_app_install_status().get("percent"))
+                        except Exception:                          # noqa: BLE001
+                            pass
             rc = proc.wait()
         finally:
             with H3_APP_INSTALL_LOCK:
@@ -23336,9 +25826,17 @@ def _h3_app_install_thread() -> None:
     # "Done" is what the engine switcher agrees with: files present AND, on a Mac that
     # renders on the compact engine, that engine built (needs_q8_dit). Judging by files
     # alone said "done" here while the switcher said "getting ready" forever (APHDSAA9).
-    ok = (not stopped and error is None and h3_available()
-          and not h3_ram_verdict().get("needs_q8_dit"))
-    if not stopped and error is None and not ok:
+    _opt = h3_app_install_option()
+    small = _opt in H3_READY_OPTIONS
+    if small:
+        ok = not stopped and error is None and h3_option_ready(_opt)
+    else:
+        ok = (not stopped and error is None and h3_available()
+              and not h3_ram_verdict().get("needs_q8_dit"))
+    if small and not stopped and error is None and not ok:
+        error = ("The download finished but the Hailuo H3 pack did not check out. "
+                 "Press Resume: nothing already downloaded is lost.")
+    elif not stopped and error is None and not ok:
         missing = h3_paths()["missing"][:3]
         error = ("The download finished but Hailuo H3 still reports: " + "; ".join(missing)
                  if missing else
@@ -23348,6 +25846,7 @@ def _h3_app_install_thread() -> None:
         H3_APP_INSTALL.update(active=False, finished_ts=time.time(), pgid=None,
                               state="stopped" if stopped else "done" if ok else "failed",
                               error=None if (stopped or ok) else error)
+    DL_STEPS.finish("h3", "cancelled" if stopped else "ok" if ok else "failed")
     if ok:
         _h3_app_install_record(wanted=False, state="done", finished_at=iso_now())
     elif not stopped:
@@ -23362,13 +25861,258 @@ def h3_app_install_resume_loop(delay_s: float = H3_APP_RESUME_DELAY_S, sleep=tim
     """Background, once per start: an H3 download that was running when Phosphene quit
     (or crashed, or the Mac restarted) carries on by itself. Stop and Done clear it."""
     sleep(delay_s)
-    if not _h3_app_install_wanted() or h3_available():
+    if not _h3_app_install_wanted():
+        return
+    _opt = h3_app_install_option()
+    if (h3_option_ready(_opt) if _opt in H3_READY_OPTIONS
+            else h3_available() and not h3_ram_verdict().get("needs_q8_dit")):
         return
     if licence_refusal_for("h3"):
         return
     code, body = h3_app_install_start("resume")
     if code >= 400:
         push(f"[h3-install] could not resume the Hailuo H3 download: {body.get('error')}")
+
+
+# ---- Switch Hailuo H3 between packs (29-30 Nov 2026) ---------------------------------
+# A Mac with one Hailuo H3 install can move to a ready-made pack: Compact ("q4") or Smallest
+# ("small"). The target pack is downloaded and checked first (h3_app_install_start(option=...)),
+# THEN the files only the old install used are offered for removal, each with the space the
+# disk really gets back (model_center.measure: an APFS clone or a hard link another copy still
+# uses frees nothing) and, when one must stay, the reason. The two packs share the Q6 video
+# model, so Smallest -> Compact downloads only the 16.0 GB encoder and frees the 0.46 GB
+# adapter; Compact -> Smallest downloads the adapter (and LTX-2.5's text reader when it is not
+# here) and frees the 16.0 GB encoder. Nothing is deleted without the person's click
+# (POST /h3/small-switch/remove, confirmed=yes).
+#   GET  /h3/small-switch[?target=q4|small]        -> h3_small_switch_status(target)
+#   POST /h3/small-switch  (target=q4|small)       -> start / resume that pack's download
+#   POST /h3/small-switch/remove (target, items, confirmed=yes)
+H3_SWITCH_ITEMS = (
+    ("text_encoder", "ddalcu-q8/text_encoder.safetensors"),
+    ("compact_engine", "h3-dit-q8"),
+    ("source", "deepbeep-pruned-bf16"),
+    ("adapter", "h3-small-pack/text-adapter"),
+    ("encoder_q4", "h3-small-pack/text-encoder-q4"),
+)
+#: The items a move to each target can free (the rest belong to that target).
+H3_SWITCH_FOR = {
+    "small": ("text_encoder", "compact_engine", "source", "encoder_q4"),
+    "q4": ("text_encoder", "compact_engine", "source", "adapter"),
+}
+_H3_SWITCH_CACHE: dict = {}
+
+
+def _h3_pictures_installed() -> bool:
+    """H3 pictures (MiniMax-H3-Image) on this Mac, or its install under way: it reads the
+    28.2 GB H3 text encoder."""
+    try:
+        if h3image_paths()["files_ok"]:
+            return True
+        d = _h3image_dir()
+        return d.is_dir() and any(d.iterdir())
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def _h3_references_installed() -> bool:
+    try:
+        spec = h3_refs_spec()
+        return bool(spec) and bool(h3_refs_paths(spec)["files_ok"])
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+def _h3_switch_keep_reason(item: str, small_ready: bool,
+                           target: str = "small") -> tuple[str | None, str | None]:
+    """(code, plain words) when this file must stay on a move to `target`; (None, None) when it
+    can go. `small_ready` = the target pack is downloaded and checked."""
+    if not small_ready:
+        return "small_not_ready", "Download the new pack first: it is checked before anything is removed."
+    settings = get_settings()
+    pref = str(settings.get("h3_pack") or "auto").strip().lower()
+    if pref == "full" and item in ("text_encoder", "compact_engine", "source"):
+        return "pack_full", "Settings ask Hailuo H3 to use the full pack, which reads this."
+    if pref in ("small", "q4") and pref != target and item == {"small": "adapter", "q4": "encoder_q4"}[pref]:
+        return "pack_setting", "Settings ask Hailuo H3 to use the other pack, which reads this."
+    if item == "text_encoder":
+        if _h3_pictures_installed():
+            return "pictures", "H3 pictures reads this file to understand your prompt, so it stays."
+        if target == "small":
+            try:
+                policy = str(_h3_app_fetch_mod().small_config().get("pictures") or "full-encoder")
+            except Exception:                                      # noqa: BLE001
+                policy = "full-encoder"
+            if policy == "full-encoder" and _h3_references_installed():
+                return "references", ("References with pictures still read this file on the small pack, "
+                                      "so it stays.")
+    if item == "source" and str(settings.get("h3_dit") or "auto").strip().lower() == "bf16":
+        return "full_engine", "Settings render with the full engine, which reads this file."
+    return None, None
+
+
+def _h3_switch_target(target: str | None) -> str:
+    t = str(target or "").strip().lower()
+    return t if t in H3_READY_OPTIONS else H3_SMALL_OPTION
+
+
+def _h3_switch_items(small_ready: bool, target: str = "small") -> list[dict]:
+    import model_center
+    lay = Path(_h3_app_fetch_mod().layout(H3_MODELS))
+    out = []
+    allowed = H3_SWITCH_FOR[_h3_switch_target(target)]
+    for item, rel in H3_SWITCH_ITEMS:
+        if item not in allowed:
+            continue
+        path = lay / rel
+        if not (path.exists() or path.is_symlink()):
+            continue
+        on_disk, frees, elsewhere = model_center.owned_measure(sys.modules[__name__], [path])
+        code, why = _h3_switch_keep_reason(item, small_ready, _h3_switch_target(target))
+        if code is None and elsewhere:
+            code, why = "elsewhere", "This file lives in a folder another app or copy of Phosphene uses."
+        out.append({"id": item, "path": str(path), "on_disk_bytes": int(on_disk),
+                    "frees_bytes": int(frees), "frees_label": _fmt_gb(int(frees)),
+                    "can_remove": code is None, "keep_code": code, "keep_reason": why})
+    return out
+
+
+def h3_switch_offered(target: str) -> bool:
+    return h3_q4_offered() if target == H3_Q4_OPTION else h3_small_offered()
+
+
+def h3_small_switch_status(force: bool = False, target: str | None = None) -> dict:
+    """What the switch screen shows for a move to `target` (small | q4): is it offered here, the
+    pack's download, and the files that could go with the space each really gives back.
+    Cached 5 s per target (/status polls)."""
+    target = _h3_switch_target(target)
+    now = time.time()
+    cached = _H3_SWITCH_CACHE.get(target)
+    if not force and cached is not None and now - cached[0] < 5.0:
+        return cached[1]
+    out = {"target": target, "offered": False, "small_ready": False, "items": [], "frees_bytes": 0}
+    try:
+        f = _h3_app_fetch_mod()
+        ready = h3_option_ready(target)
+        items = _h3_switch_items(ready, target)
+        if target == H3_Q4_OPTION:
+            plan = f.plan(H3_MODELS, components=f.OPTIONS["q4"])
+        else:
+            plan = f.plan(H3_MODELS, components=f.OPTIONS[H3_SMALL_OPTION], gemma_dir=h3_gemma_dir())
+        import model_center
+        removable = [Path(i["path"]) for i in items if i["can_remove"]]
+        frees = model_center.owned_measure(sys.modules[__name__], removable)[1] if removable else 0
+        inst = h3_app_install_status() if h3_app_install_option() == target else {}
+        out.update({
+            "offered": bool(h3_switch_offered(target) and items),
+            "small_hosted": h3_small_hosted(), "small_ready": ready,
+            "ram_gb": float(SYSTEM_RAM_GB or 0),
+            "download": {k: plan.get(k) for k in ("total_bytes", "remaining_bytes", "need_bytes",
+                                                   "free_bytes", "enough_space", "complete")},
+            "gemma_shared": bool((plan.get("gemma") or {}).get("complete")),
+            "installing": bool(inst.get("active")), "percent": inst.get("percent"),
+            "error": inst.get("error"),
+            "items": items, "frees_bytes": int(frees), "frees_label": _fmt_gb(int(frees)),
+        })
+    except Exception as exc:                                       # noqa: BLE001
+        out["error"] = str(exc)[:200]
+    _H3_SWITCH_CACHE[target] = (now, out)
+    return out
+
+
+def h3_switch_statuses() -> dict:
+    """/status.h3.switches: every pack this Mac could move to, keyed by target. A target is
+    left out when it is not offered here."""
+    out = {}
+    for t in H3_READY_OPTIONS:
+        if h3_switch_offered(t):
+            out[t] = h3_small_switch_status(target=t)
+    return out
+
+
+def h3_small_switch_start(target: str | None = None) -> tuple[int, dict]:
+    """Download (or resume) the target pack for the switch. Removes nothing."""
+    target = _h3_switch_target(target)
+    if not h3_switch_offered(target):
+        return 400, {"error": "That Hailuo H3 pack is not offered on this Mac."}
+    _H3_SWITCH_CACHE.clear()
+    return h3_app_install_start("switch", option=target)
+
+
+def h3_small_switch_remove(items, confirmed: bool, target: str | None = None) -> tuple[int, dict]:
+    """Delete the H3 files the person ticked, after a fresh check under the download lock.
+    freed = what the disk really gets back (measured before deleting, clone and hard-link aware);
+    disk_free_delta = the free space before vs after, as a second witness."""
+    target = _h3_switch_target(target)
+    if not confirmed:
+        return 400, {"error": "Confirm which files to remove first."}
+    want = [i for i in dict.fromkeys(str(x).strip() for x in items or ()) if i]
+    known = set(H3_SWITCH_FOR[target])
+    if not want or any(i not in known for i in want):
+        return 400, {"error": "Unknown files to remove."}
+    with H3_APP_INSTALL_LOCK:
+        if H3_APP_INSTALL.get("active"):
+            return 409, {"error": "Hailuo H3 is downloading right now. Try again when it finishes."}
+    import fcntl
+    import model_center
+    lay = Path(_h3_app_fetch_mod().layout(H3_MODELS))
+    try:
+        fd = os.open(str(lay / ".h3_app_fetch.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return 500, {"error": "The Hailuo H3 folder cannot be locked."}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 409, {"error": "A Hailuo H3 download is using these files. Try again when it finishes."}
+        rows = {r["id"]: r for r in _h3_switch_items(h3_option_ready(target), target)}
+        refused = [{"id": i, "keep_code": rows[i]["keep_code"], "keep_reason": rows[i]["keep_reason"]}
+                   for i in want if i in rows and not rows[i]["can_remove"]]
+        if refused:
+            return 409, {"error": refused[0]["keep_reason"], "refused": refused}
+        targets = [Path(rows[i]["path"]) for i in want if i in rows]
+        frees = model_center.measure(targets)[1] if targets else 0
+        before = free_bytes_at(lay)
+        removed = []
+        for i in want:
+            if i not in rows:
+                continue
+            t = Path(rows[i]["path"])
+            try:
+                if t.is_dir() and not t.is_symlink():
+                    shutil.rmtree(t)
+                else:
+                    t.unlink()
+                removed.append(i)
+            except OSError as exc:
+                push(f"[h3-switch] could not remove {t}: {exc}")
+                return 500, {"error": f"Could not remove {t.name}. Refresh to see what remains.",
+                             "removed": removed}
+        after = free_bytes_at(lay)
+        # The moved-to pack renders from now on (the setting follows the move).
+        try:
+            if str(get_settings().get("h3_pack") or "auto").strip().lower() not in ("auto", target):
+                update_settings({"h3_pack": target})
+        except Exception:                                          # noqa: BLE001
+            pass
+    finally:
+        os.close(fd)
+    h3_status_invalidate()
+    _H3_SWITCH_CACHE.clear()
+    _H3_APP_PLAN_CACHE["plan"] = None
+    try:
+        model_center.siblings_changed()
+    except Exception:                                              # noqa: BLE001
+        pass
+    push(f"[h3-switch] removed {', '.join(removed) or 'nothing'}: {_fmt_gb(int(frees))} freed")
+    return 200, {"ok": True, "removed": removed, "freed": int(frees), "freed_label": _fmt_gb(int(frees)),
+                 "disk_free_delta": int(max(0, after - before))}
+
+
+def free_bytes_at(path: Path) -> int:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return 0
 
 
 def _stop_h3_app_install_at_exit() -> None:
@@ -23533,6 +26277,11 @@ _ANALYTICS_EVENTS = (
     # finished pack download, naming which KIND of place served it (closed list), so a
     # failover to our server shows up instead of silently costing bandwidth.
     "model_download",
+    # Settings > Updates > Earlier versions (owner, 28 Nov 2026): which release made people go back.
+    "version_rollback",
+    # 29 Nov 2026 (churn study): started / 25-50-75% / finished / failed / gave up, per
+    # download lane, and whether the first-run chooser offered Hailuo H3.
+    "download_step", "model_choices_shown",
 )
 
 
@@ -24373,11 +27122,24 @@ PRO_HINT_GAP_SEC = 48 * 3600
 PRO_HINT_WHERE = ("topbar", "remote_hint", "remote_panel", "pro_modal", "star_card",
                   "speedup_line", "fast_draft_line", "vertical_hint", "feature_gate",
                   "settings", "whats_new", "whats_new_speed", "how_take",
-                  "your_pro", "china_renew")
+                  "your_pro", "china_renew", "ming_speed",
+                  # The Studio top bar (webapp/js/topbar.js): the bar's Pro control
+                  # pressed by someone who already has Pro (opens Your Pro). Free presses stay `topbar`.
+                  "topbar_member",
+                  # The Models page (30 Nov 2026): a Pro add-on's "Pro" tag, and the row's "See what Pro adds".
+                  "models_tag", "models_row")
+# Selected Studio top-bar layout.
+PRO_TOPBAR_DESIGNS = ("v1",)
+# support_click (docs/ANALYTICS.md): the Support control in the bar.
+SUPPORT_CLICK_WHERE = ("topbar_support",)
 # pro_click (docs/ANALYTICS.md): `open` the Pro window opened, `get` a Get Pro / plan link pressed,
 # and inside the window `restore` (Restore Pro), `key` (a licence key submitted; never the key), `close`.
-PRO_CLICK_ACTIONS = ("open", "get", "restore", "key", "close")
-PRO_CLICK_PLANS = ("monthly", "yearly", "founding")
+# The short window (29 Nov 2026): `expand` (See everything Pro does), `licence` (the top bar's "I have a licence"),
+# `activated` (a key turned Pro on), which carries `from` (PRO_LICENCE_FROM): which way the key reached the field.
+PRO_CLICK_ACTIONS = ("open", "get", "restore", "key", "close", "expand", "licence", "activated")
+PRO_LICENCE_FROM = ("row", "topbar", "entry", "paste")
+# founding_cny / year_cny_wechat (28 Nov 2026): the Pro window in Chinese sells the yuan plans, as /zh/pricing/ does.
+PRO_CLICK_PLANS = ("monthly", "yearly", "founding", "founding_cny", "year_cny_wechat")
 PRO_HINT_ACTIONS = ("shown", "dismissed", "opened")
 PRO_HINT_LANE = "ltx_fast_draft_5s"
 _PRO_HINT_THIS_RUN = {"shown": False}
@@ -24492,13 +27254,210 @@ def pro_hint_answer(job_id: str, action: str) -> bool:
     return True
 
 
-def pro_click_report(where: str, action: str, plan: str = "") -> None:
+def pro_click_report(where: str, action: str, plan: str = "", bar: str = "", src: str = "") -> None:
     if where in PRO_HINT_WHERE and action in PRO_CLICK_ACTIONS:
         props = {"where": where, "action": action, "version": running_version()}
+        if action == "activated" and src in PRO_LICENCE_FROM:
+            props["from"] = src
+        if bar in PRO_TOPBAR_DESIGNS:
+            props["bar"] = bar
         # Which plan button, only on a Get Pro press in the Pro window or on What's new's two price links (L154).
         if plan in PRO_CLICK_PLANS and action == "get" and where in ("pro_modal", "whats_new"):
             props["plan"] = plan
         _analytics_capture("pro_click", props)
+
+
+# ---- The Pro window: "On your Mac", the proof row and the plan buttons (28 Nov 2026) --------------------
+# Numbers come from the website (pro_speed.py reads /data/pro-speed.json and /stats.json, with a cached
+# and a bundled copy); this function only says which ones are true for THIS Mac. Fetched only when the
+# version check may reach the internet (the same switch as the star count), so an offline Studio shows the
+# bundled copy or nothing.
+_PRO_SPEED_SRC = _pro_speed.Source(_pro_speed.URL, STATE_DIR / "pro-speed.json", _pro_speed.BUNDLED)
+_PRO_STATS_SRC = _pro_speed.Source(_pro_speed.STATS_URL, STATE_DIR / "site-stats.json", None,
+                                   check=_pro_speed.validate_stats)
+_PRO_CHECKOUT_FILE = ROOT / "pro_checkout.json"
+PRO_CHECKOUT_PLANS = PRO_CLICK_PLANS
+
+
+def pro_checkout_urls() -> dict:
+    """{plan: Whop checkout link} from pro_checkout.json (a copy of the site's WHOP_CHECKOUT.urls)."""
+    try:
+        doc = json.loads(_PRO_CHECKOUT_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    urls = doc.get("urls") if isinstance(doc, dict) else None
+    return {k: v for k, v in (urls or {}).items()
+            if k in PRO_CHECKOUT_PLANS and isinstance(v, str) and v.startswith("https://whop.com/checkout/")}
+
+
+def pro_window_payload(lang: str | None = None) -> dict:
+    """GET /pro/window: what the Pro window shows for this Mac. Every number is from a file, never typed."""
+    import concurrent.futures as _cf
+    online = bool(VERSION_CHECK_ENABLED)
+    with _cf.ThreadPoolExecutor(max_workers=3) as ex:
+        f_speed = ex.submit(_PRO_SPEED_SRC.get, online)
+        f_stats = ex.submit(_PRO_STATS_SRC.get, online)
+        f_stars = ex.submit(star_prompt_stars)
+        speed, source = f_speed.result()
+        stats, _ = f_stats.result()
+        try:
+            stars = f_stars.result()
+        except Exception:  # noqa: BLE001
+            stars = None
+    chip = _pro_speed.chip_class(hostinfo.chip_brand())
+    ram = int(round(SYSTEM_RAM_GB or 0))
+    mac_app = bool(_dist.is_mac_app())
+    perks = pro_perks.perks()
+    rows = _pro_speed.rows_for_mac(speed, perks, chip, ram, mac_app, running_version(),
+                                   name_of=lambda p: pro_perks._word(p, "name", lang))
+    # The measured H3 race clip's numbers and conditions (pro_perks.json h3-faster), for the race block.
+    h3 = pro_perks.perk("h3-faster") or {}
+    h3r = pro_perks.rows("h3-faster")
+    race = None
+    if h3r.get("free_s") and h3r.get("pro_s"):
+        c = _pro_speed.conditions("h3-faster", h3, speed)
+        race = {"free_s": float(h3r["free_s"]), "pro_s": float(h3r["pro_s"]),
+                "machine": str((h3.get("measured") or {}).get("machine") or ""),
+                "min_ram_gb": c["min_ram_gb"], "mac_app_only": c["mac_app_only"],
+                "applies_when": c["applies_when"]}
+    ltx = pro_perks.perk("ltx-faster") or {}
+    return {
+        "mac": {"chip": chip, "ram_gb": ram, "install": "mac-app" if mac_app else "pinokio"},
+        "rows": [{k: r[k] for k in ("perk", "name", "setting", "free_s", "pro_s", "kind", "macs",
+                                    "applies_when")} for r in rows],
+        "asterisk_macs": _pro_speed.asterisk_macs(rows),
+        "source": source, "release": (speed or {}).get("release", ""), "generated": (speed or {}).get("generated", ""),
+        # A test panel previewing with a SAMPLE speed file says so on screen (never a real install's numbers).
+        "sample": bool(not _state_dir_is_native() and (speed or {}).get("sample")),
+        "proof": {"renders": (stats or {}).get("renders"), "macs": ((speed or {}).get("totals") or {}).get("macs"),
+                  "stars": stars},
+        "race": race,
+        # The LTX speed-up's own conditions for the feature list ("on by default" only where it runs).
+        "ltx_applies_when": _pro_speed.conditions("ltx-faster", ltx, speed)["applies_when"],
+        "plans": sorted(pro_checkout_urls()),
+        # The value half (v2): measured LTX and Hailuo H3 pairs and the video speed-ups coming next (pro_perks.json).
+        "value": _pro_speed.value_block(perks, running_version(), speed,
+                                        name_of=lambda p: pro_perks._word(p, "name", lang)),
+        # Every Pro perk released in this Studio (pro_perks.json), in the user's language, with its conditions:
+        # the window adds the ones its own feature list does not show yet, so a new perk is never missing.
+        "perks": [{"id": p["id"], "name": pro_perks._word(p, "name", lang), "now": pro_perks._word(p, "now", lang),
+                   "where": p.get("where") or "", "kind": p.get("kind") or "", **_pro_speed.conditions(p["id"], p, speed)}
+                  for p in perks if _pro_speed.released_by(p, running_version())],
+    }
+
+
+# The Pro door (30 Nov 2026): the button that opened the Pro window, in the door scheme's words (topbar,
+# star_card, chip.<perk>, refusal.<perk>). It rides on the checkout note as `pro_door`; a licence server
+# that does not know the key yet drops it (whop.attribution keeps ATTR_KEYS only), so sending it is safe.
+PRO_DOOR_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$")
+
+
+def pro_door_ok(door) -> str:
+    """The door when it fits the scheme (64 chars at most), else ''."""
+    return door if isinstance(door, str) and len(door) <= 64 and PRO_DOOR_RE.fullmatch(door) else ""
+
+
+# The website's /buy/ hand-off (phosphene.video/buy/?plan=..&pro_door=..): the plan button opens it in the
+# person's own browser, which sends the checkout note itself, so the browser keeps the licence server's claim
+# cookie and /welcome/ shows the key the moment Whop sends them back (a note sent from here leaves the cookie
+# with the Studio, and /welcome/ falls back to the email sign-in). Used only once the page is live: the Studio
+# reads /buy/ (at most every 30 minutes; 10 after a miss) and opens it only when it is the hand-off page.
+_PRO_BUY_PROBE = {"t": 0.0, "ok": False}
+_PRO_BUY_MARK = b"data-buy-plans"
+
+
+def pro_buy_live(fetch=None) -> bool:
+    now = time.time()
+    if now - _PRO_BUY_PROBE["t"] < (1800 if _PRO_BUY_PROBE["ok"] else 600) and _PRO_BUY_PROBE["t"]:
+        return _PRO_BUY_PROBE["ok"]
+    ok = False
+    if VERSION_CHECK_ENABLED or fetch is not None:
+        try:
+            if fetch is None:
+                import urllib.request as _ur
+                req = _ur.Request(_site_links.SITE + "/buy/", headers={"User-Agent": "phosphene-studio"})
+                with _ur.urlopen(req, timeout=1.5) as resp:
+                    page = resp.read(64 * 1024) if resp.status == 200 else b""
+            else:
+                page = fetch()
+            ok = _PRO_BUY_MARK in (page or b"")
+        except Exception:  # noqa: BLE001 - offline or not deployed yet: the Whop link path stays
+            ok = False
+    _PRO_BUY_PROBE.update(t=now, ok=ok)
+    return ok
+
+
+def pro_buy_link(plan: str, door: str = "") -> str:
+    """phosphene.video/buy/ for this plan, with the window's tags (the same ones the note would carry)."""
+    from urllib.parse import urlencode
+    q = {"plan": plan}
+    door = pro_door_ok(door)
+    if door:
+        q["pro_door"] = door
+    tags = _pro_checkout_attribution(plan, door)   # empty with analytics off, as on the site with Do Not Track
+    q.update({k: tags[k] for k in ("placement", "utm_source", "utm_medium", "utm_campaign", "utm_content") if k in tags})
+    return _site_links.SITE + "/buy/?" + urlencode(q)
+
+
+def _pro_checkout_attribution(plan: str, door: str = "") -> dict:
+    """The checkout note's tags, the same words the website's own note carries (site analytics.ts
+    intentBody): which app and button, never who. Empty when analytics is off, as the site does for
+    Do Not Track."""
+    if not _analytics_enabled():
+        return {}
+    tags = {"utm_source": _site_links.SOURCE_APP, "utm_medium": _site_links.medium(),
+            "utm_campaign": "get-pro", "utm_content": "pro-modal", "placement": f"pro_modal.{plan}"}
+    if pro_door_ok(door):
+        tags["pro_door"] = door
+    inst = install_source_tags()
+    if inst:
+        tags["install_source"], tags["install_via"] = inst["is"], inst["iv"]
+    return tags
+
+
+def pro_checkout_link(plan: str, post=None, door: str = "", buy_fetch=None) -> dict:
+    """The Whop checkout for a Pro window plan button: {url, minted, plan} or {} for an unknown plan.
+
+    The website joins a payment to the button that led there through a checkout note to its server
+    (POST /api/v1/whop/funnel, stage checkout_started). With mint=true the server answers a one-off
+    checkout carrying the note's id into the payment (an exact join); otherwise it joins on the only
+    click on that plan in the 45 minutes before the payment. That server accepts notes from the
+    website's own origin, so the Studio names it. The note carries no person, address or licence.
+    Waits at most 1.5 s for the minted link; anything else opens the plain plan link."""
+    import uuid
+    base = pro_checkout_urls().get(plan)
+    if not base:
+        return {}
+    if post is None and pro_buy_live(buy_fetch):
+        # The browser sends the note itself (claim cookie -> the key on /welcome/ at once); see pro_buy_live.
+        return {"url": pro_buy_link(plan, door), "minted": False, "plan": plan, "via": "buy"}
+    attrs = _pro_checkout_attribution(plan, door)
+    journey = str(uuid.uuid4())
+    body = json.dumps({"stage": "checkout_started", "plan": plan, "journey": journey,
+                       "environment": "production", "mint": True, "attribution": attrs}).encode()
+    url, minted = base, False
+    if VERSION_CHECK_ENABLED:
+        try:
+            if post is None:
+                import urllib.request as _ur
+                req = _ur.Request(_site_links.SITE + "/api/v1/whop/funnel", data=body, method="POST",
+                                  headers={"Content-Type": "application/json", "Origin": _site_links.SITE,
+                                           "User-Agent": "phosphene-studio"})
+                with _ur.urlopen(req, timeout=1.5) as resp:
+                    ans = json.loads(resp.read(64 * 1024).decode("utf-8", "replace"))
+            else:
+                ans = post(body)
+            got = ans.get("url") if isinstance(ans, dict) else None
+            if isinstance(got, str) and got.startswith("https://whop.com/checkout/"):
+                url, minted = got, True
+        except Exception:  # noqa: BLE001 - slow or offline: the plain link still sells
+            pass
+    if not minted and attrs:
+        # Whop keeps utm_* on a checkout link; the note above is what the join reads, these only help.
+        from urllib.parse import urlencode
+        url = base + ("&" if "?" in base else "?") + urlencode(
+            {k: attrs[k] for k in ("utm_source", "utm_medium", "utm_campaign", "utm_content") if k in attrs})
+    return {"url": url, "minted": minted, "plan": plan}
 
 
 def _remote_devices() -> list:
@@ -24947,6 +27906,9 @@ _ANALYTICS_REFUSAL_REASONS = (
     # Ingredients with fewer than 2 pictures, or pictures gone from disk.
     ("ingredients_input", ("ingredients needs 2-8 reference images",
                            "reference image(s) not found on disk")),
+    # Hailuo H3 small pack: a clip with a picture under the full-encoder policy,
+    # on a Mac without the 28.2 GB H3 text encoder (h3_small_picture_refusal_message).
+    ("h3_text_encoder", ("on the hailuo h3 small pack a picture needs",)),
 )
 
 _ANALYTICS_REFUSAL_SLUGS = tuple(s for s, _ in _ANALYTICS_REFUSAL_REASONS)
@@ -25306,6 +28268,8 @@ def _analytics_render_event(job: dict) -> None:
             "source": _analytics_source(p, job),
             "audio_mode": _analytics_audio_mode(p, engine, mode),
         }
+        props.update(m5_receipts.properties(job))
+        props.update(m5_receipts.timing_properties(job, props["chip_family"], engine))
         if mode == "image" and job.get("image_partial"):
             partial = job["image_partial"]
             import image_diagnostics
@@ -25356,6 +28320,10 @@ def _analytics_render_event(job: dict) -> None:
         # the prompt-encoding abort fix (WarmHelper.run).
         if job.get("gpu_abort_retry"):
             props["gpu_abort_retry"] = True
+        # 29 Nov 2026: an H3 render the person started with Try anyway after a memory
+        # refusal - whether those finish is the evidence for loosening the check itself.
+        if job.get("mem_override"):
+            props["mem_override"] = True
         if isinstance(job.get("helper_warm"), bool):
             props["helper_warm"] = job["helper_warm"]
         # #206: macOS memory pressure level (1/2/4) and available memory, in
@@ -28324,6 +31292,7 @@ def crisper_detail_decide(p: dict, *, mode: str, quality: str) -> dict | None:
 
 # One authority for config selection and admission immediately before a private render.
 agent_image_engine._ph3image_pro_status = lambda: pro_status()
+agent_image_engine._ming_pro_status = lambda: pro_status()
 
 
 def pro_receipt(payload: dict) -> dict | None:
@@ -29076,6 +32045,16 @@ class WarmHelper:
                 # "[pro] fast draft on" is the speed-up AND Fast draft (pro_speedup.py).
                 _job["pro_speedup_ran"] = line.strip() in ("[pro] speed-up on", "[pro] fast draft on")
                 _job["pro_fast_draft_ran"] = line.strip() == "[pro] fast draft on"
+        if line.startswith("[mlx] run peak "):
+            # The helper's MLX peak for this render (mlx_warm_helper._mlx_phase_peak). Kept on the job
+            # for support diagnostics (support_diagnostics.job_row -> peak_gb), never sent anywhere else.
+            _m = re.match(r"\[mlx\] run peak ([0-9.]+) GiB", line)
+            _job = _thread_job()
+            if _m and _job is not None:
+                try:
+                    _job["mlx_peak_gb"] = round(float(_m.group(1)), 2)
+                except ValueError:
+                    pass
         if not self._metal_timeout_seen and self._METAL_TIMEOUT_RX.search(line):
             self._metal_timeout_seen = True
         if not self._past_prompt_encode and self._PAST_PROMPT_ENCODE_RX.search(line):
@@ -39619,6 +42598,8 @@ def image_max_refs(engine_override) -> int:
         return h3image_max_refs()
     if eng.startswith("h3restyle"):
         return 1                      # the picture to restyle; a second anchor makes the model copy one
+    if eng.startswith("ming_"):
+        return MING_MAX_REFS          # single-picture edit (multi-ref tested and left off for this checkpoint)
     return IMAGE_MAX_REFS_FLUX3 if eng in flux3_engine.PRESETS else IMAGE_MAX_REFS
 
 
@@ -40509,6 +43490,10 @@ def make_job(form: dict[str, list[str]] | dict[str, str], *,
             push(f"[image] {engine_override} is not ready on this Mac (it needs the Hailuo H3 pack and its "
                  "own download) - rendering with Auto instead.")
             engine_override = "auto"
+        if engine_override.startswith("ming_") and not _ming_available():
+            push(f"[image] {engine_override} is not ready on this Mac (needs its one-time download) "
+                 "- rendering with Auto instead.")
+            engine_override = "auto"
         if engine_override.startswith("h3image") and not _h3image_available():
             push(f"[image] {engine_override} is not ready on this Mac (it needs the Hailuo H3 pack and its "
                  "own download) - rendering with Auto instead.")
@@ -40552,6 +43537,12 @@ def make_job(form: dict[str, list[str]] | dict[str, str], *,
                 # this line was added.
                 "ideo_quantize": f("ideo_quantize", ""),
                 "ideo_reference_bridge": f("ideo_reference_bridge", ""),
+                "ming_transparent": f("ming_transparent", ""),
+                "ming_pro_speed": ("1" if (str(f("ming_pro_speed", "")).strip().lower() in ("1", "true", "yes", "on")
+                                           and ming_pro_speed_allowed()) else ""),
+                # The person said yes to this picture model's download (the offer
+                # other_image_model_refusal made); the render may fetch it.
+                "download_ok": (f("download_ok", "") or "").strip() == "1",
                 "aspect": aspect,
                 "n": n,
                 "seed": str(seed),
@@ -40576,7 +43567,12 @@ def make_job(form: dict[str, list[str]] | dict[str, str], *,
     prompt = override_prompt if override_prompt is not None else f("prompt", "")
     # Upscale ×2 keeps an empty prompt: its worker falls back to the source
     # clip's own prompt, which a generic filler here would shadow.
-    if not prompt and mode_in != "upscale":
+    # Lip-sync gets a PERFORMANCE, not a scene (29 Nov 2026, ZB8XPWA6): the
+    # form used to refuse an empty box with a grey line far above Generate,
+    # and a customer read that as "Generate does nothing".
+    if not prompt and mode_in == "a2v":
+        prompt = A2V_DEFAULT_PROMPT
+    elif not prompt and mode_in != "upscale":
         prompt = "A cinematic atmospheric scene"
     # Resolve a character token BEFORE reading the quality cell. The two
     # character surfaces submit ``quality_choice`` (draft/pro/high/high720),
@@ -40801,6 +43797,7 @@ def make_job(form: dict[str, list[str]] | dict[str, str], *,
     # or a curl must never reach the worker asking for an adapter this install
     # doesn't have).
     _h3_turbo = (f("h3_turbo", "") or "").strip().lower() in ("1", "true", "on", "yes")
+    _h3_turbo_first_use = False     # adapter missing, fetched by the render
     # Speed switch: "1" = Fast (TaoMate 3-step adapter), "0" = Best (the
     # shape's own sampler), absent/"auto" = the default: Fast on Draft,
     # Standard and High when installed, unless a Steps pin says which sampler
@@ -40915,7 +43912,13 @@ def make_job(form: dict[str, list[str]] | dict[str, str], *,
         _h3_refs_on = bool(_h3_refs and mode_in in h3_refs.MODES)
         if not _h3_refs_on and _h3_turbo and h3_available():
             _turbo = h3_turbo_status()
-            if not _turbo["available"]:
+            if (not _turbo["available"] and _turbo["supported"]
+                    and h3_speed_adapter_first_use("turbo")):
+                # Fetched on first use (install_h3.js no longer builds it):
+                # Turbo stays on the job and the render downloads the adapter
+                # first. Said once the other speeds have had their say below.
+                _h3_turbo_first_use = True
+            elif not _turbo["available"]:
                 push("Turbo requested but " + (
                     "this H3 checkout's runner has no --lora support — update "
                     "the pack." if not _turbo["supported"] else
@@ -41040,6 +44043,22 @@ def make_job(form: dict[str, list[str]] | dict[str, str], *,
                 and h3_cell_takes_v13(H3_TIERS[_h3_tier])
                 and h3_v13_status()["available"]):
             _h3_v13 = True
+        elif (not _h3_refs_on and not _h3_flex and not _h3_flex_turbo and not _h3_v13_off and not _h3_tristep and not _h3_turbo
+                and not _h3_steps
+                and mode_in in H3_V13_MODES and h3_available()
+                and h3_cell_takes_v13(H3_TIERS[_h3_tier])
+                and h3_speed_adapter_first_use("v13")):
+            # v1.3 is what Best renders on High, and it is fetched on first use
+            # now (install_h3.js no longer builds it): keep it on the job; the
+            # render downloads the adapter first, or says why it could not.
+            _h3_v13 = True
+            push(f"{H3_V13_NAME} (Best at High) is not on this Mac yet - the render "
+                 f"downloads it first ({_first_use_download_gb('h3_turbo_v13', H3_V13_SOURCE_BYTES):.1f} GB, "
+                 f"one time).")
+        if _h3_turbo and _h3_turbo_first_use:
+            push(f"Turbo's adapter is not on this Mac yet - the render downloads it first "
+                 f"({_first_use_download_gb('h3_turbo_v10', H3_TURBO_SOURCE_BYTES):.1f} GB, "
+                 f"one time), then renders with Turbo.")
         if _h3_refs_on:
             # References runs on its own sampler: preserve explicitly requested speed /
             # Clean up sound switches so pre-queue validation can refuse them with a clear
@@ -42154,6 +45173,8 @@ def _preflight_estimate_ram_gb(cfg, refs: int = 0) -> float:
         return h3image_need_gb(_h3image_tier_of_mp(getattr(cfg, "h3image_mp", 8.0)), refs)
     if cfg.kind == "h3restyle":
         return H3RESTYLE_PEAK_GB
+    if cfg.kind == "ming":
+        return ming_need_gb(getattr(cfg, "ming_tier", "standard"))
     if cfg.kind == "hidream":
         # 2026-05-31 review fix: HiDream-O1 BF16 was exempt from the RAM gate
         # (fell through to the 1.0 GB `!= mflux` branch). Its Metal residency
@@ -42297,6 +45318,8 @@ _IMAGE_ENGINE_LABELS = {
     "h3image_draft_inline": "MiniMax-H3-Image (Draft, 4 MP)",
     "h3image_standard_inline": "MiniMax-H3-Image (Standard, 8 MP)",
     "h3image_high_inline": "MiniMax-H3-Image (High, 16 MP)",
+    "ming_standard_inline": "Ming-Image 0.2 Design (Standard, 1 MP)",
+    "ming_high_inline": "Ming-Image 0.2 Design (High, 4 MP)",
 }
 
 # Fleet Mac sizes, for "needs a 32 GB Mac" copy. The pre-flight compares
@@ -42347,10 +45370,15 @@ def _preflight_image_job(cfg, *, engine_override: str = "auto", refs: int = 0) -
     (pass or skip) so post-mortems can tell the difference between "preflight
     rejected this" and "preflight passed and the render still died".
     """
-    if getattr(cfg, "kind", None) != "ph3image":
-        import ph3_image_service
-        ph3_image_service.evict()
-    if getattr(cfg, "kind", None) == "ph3image" and getattr(cfg, "ph3image_warm_service", False) and HELPER.is_alive():
+    import ph3_image_service
+    ph3_image_service.evict(keep=getattr(cfg, "kind", None))
+    if getattr(cfg, "kind", None) != "ming" or not getattr(cfg, "ming_pro_profile", False):
+        import ming_image_service
+        ming_image_service.evict()
+    if (getattr(cfg, "kind", None) == "ph3image" and getattr(cfg, "ph3image_warm_service", False)
+            or getattr(cfg, "kind", None) == "h3image" and getattr(cfg, "h3image_warm_service", False)
+            or getattr(cfg, "kind", None) == "ming" and getattr(cfg, "ming_pro_profile", False)) \
+            and HELPER.is_alive():
         # The resident image stack and the video helper cannot both keep their
         # full weights on the reference Mac. The GPU gate makes the helper idle.
         HELPER.kill()
@@ -42389,6 +45417,11 @@ def _preflight_image_job(cfg, *, engine_override: str = "auto", refs: int = 0) -
             "Restyle on Hailuo H3 isn't ready on this Mac: it runs on the Hailuo H3 pack, decodes with "
             "P-H3-Image and needs its own one-time download. Pick Restyle a picture in Image Studio and "
             "click its download chip.")
+    if str(engine_override or "").lower().startswith("ming_") and not _ming_available():
+        raise RenderRefused(
+            "pack_missing",
+            "Ming-Image 0.2 Design isn't downloaded on this Mac yet. Pick Ming-Image 0.2 Design in "
+            "Image Studio and click its download chip, or use FLUX.2 [klein] now.")
     if str(engine_override or "").lower().startswith("hidream") and not _hidream_available():
         raise RenderRefused(
             "pack_missing",
@@ -42431,6 +45464,17 @@ def _preflight_image_job(cfg, *, engine_override: str = "auto", refs: int = 0) -
         # atomically with choosing its process. Counting all resident weights
         # again here would refuse the second image on a 64 GB Mac.
         need_gb = agent_image_engine.ph3image_resident_headroom_gb(cfg)
+    if cfg.kind == "h3image" and agent_image_engine.h3image_warm_ready(cfg):
+        # Same as above: the resident worker checks its own cold or warm budget when it picks its
+        # process, and falls back to staged when it does not fit. Counting the kept DiT again here
+        # would refuse the second picture.
+        need_gb = min(need_gb, agent_image_engine.h3image_resident_headroom_gb(cfg))
+    if cfg.kind == "ming" and getattr(cfg, "ming_pro_profile", False):
+        import ming_image_service
+        if ming_image_service.WORKER.alive():
+            # Faster Ming-Image keeps its worker loaded between pictures; that memory already shows as
+            # used. The worker checks its own warm budget (6 GB) and falls back to normal speed itself.
+            need_gb = min(need_gb, 6.0)
     if free_gb < need_gb and HELPER.is_alive():
         # The video helper keeps its pipelines warm between jobs; on a 32 GB
         # Mac that is most of the memory an image engine needs, and the fleet
@@ -42760,6 +45804,7 @@ def run_image_job_inner(job: dict) -> None:
             **(_ph3image_sidecar_credit() if cfg.kind == "ph3image" else {}),
             **(_h3image_sidecar_credit() if cfg.kind == "h3image" else {}),
             **(_h3restyle_sidecar_credit() if cfg.kind == "h3restyle" else {}),
+            **(_ming_sidecar_credit() if cfg.kind == "ming" else {}),
         }
         try:
             sidecar_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
@@ -42777,6 +45822,7 @@ def run_image_job_inner(job: dict) -> None:
     p["engine"] = cfg.kind + (f"/{cfg.mflux_family}" if cfg.kind == "mflux" else "")
     p["model"] = (f"{PH3IMAGE_REPO}@{PH3IMAGE_REVISION[:7]}" if cfg.kind == "ph3image"
                   else f"{H3IMAGE_REPO}@{H3IMAGE_REVISION[:7]}" if cfg.kind == "h3image"
+                  else f"{MING_REPO}@{MING_REVISION[:7]}" if cfg.kind == "ming"
                   else getattr(cfg, "mflux_model", None) or cfg.kind)
     p["output_dir"] = str(out_dir)
     push(f"Image job done: {len(candidate_paths)} candidate(s) in {elapsed}s "
@@ -44284,6 +47330,12 @@ H3_A2V_CONTRACT = ("The speaker lip-syncs every syllable to the supplied "
                    "soundtrack, exactly as it is.")
 
 
+#: What an empty Lip-sync prompt box renders (make_job): a performance in the
+#: LTX lip-sync recipe's own words - name the sync, never the stillness.
+A2V_DEFAULT_PROMPT = ("A person sings to camera, eyebrows lifting on the high "
+                      "notes, breathing between lines")
+
+
 def h3_a2v_prompt(prompt: str) -> str:
     """The lip-sync prompt with its sync contract, added once.
 
@@ -44698,16 +47750,140 @@ def h3_admission_check(cmd: list[str], env: dict | None, cwd: str | None = None)
 
 
 def h3_busy_refusal_message(need_gib, free_gib, apps: list[tuple[str, float]],
-                            *, longer: bool = False) -> str:
+                            *, longer: bool = False, smaller_label: str | None = None) -> str:
     need, free = _h3_mem_pair_words(need_gib, free_gib)
     top = (f" The apps using the most right now: {_memory_top_apps_words(apps)}."
            if apps else "")
-    shorter = (" Or make a 5 s clip (needs about 3 GB less memory)."
-               if longer else "")
+    if smaller_label:
+        # 29 Nov 2026: the card offers it as a button (job["h3_smaller"]).
+        shorter = f" {smaller_label} fits the memory free now: press Make it smaller."
+    elif longer:
+        shorter = " Or make a 5 s clip (needs about 3 GB less memory)."
+    else:
+        shorter = ""
     return (f"Not enough free memory to start this Hailuo H3 clip: it needs {need}{free} "
             f"on this {SYSTEM_RAM_GB:.0f} GB Mac, and other apps kept it for "
             f"{H3_BUSY_WAIT_S / 60:.0f} minutes.{top} Quit some of them (browsers with "
-            f"many tabs, games, other AI apps), then press Retry.{shorter}")
+            f"many tabs, games, other AI apps), then press Retry, or Try anyway.{shorter}")
+
+
+# ---- After the wait: "Make it smaller" and "Try anyway" (29 Nov 2026) --------------------
+# Fleet, 14 days to 29 Nov (owner Macs out): 126 memory_low refusals on 30 16 GB Macs, while
+# 37 made an H3 video. At those refusals macOS reported 8-16 GB available at normal pressure,
+# the same buckets 574 finished 16 GB H3 renders started in - the runner's "free now" (free +
+# inactive + purgeable + speculative) leaves out what macOS frees by compressing. That is a
+# hint, not proof that a refused clip would finish, so the check itself is NOT loosened here.
+# The refusal stops being a dead end instead:
+#   * Make it smaller - the Studio asks the runner (admission only, nothing loads) about the
+#     next smaller shapes of the same clip and offers the first one that fits what is free now;
+#   * Try anyway - the person's own choice: the run is told to count the memory as free
+#     (H3_SIMULATE_AVAILABLE_GB, the pinned engine's own override, so no engine pin moves).
+#     Its outcome rides on the render event as mem_override=true: that is the evidence a
+#     later change to the check itself needs.
+H3_SMALLER_MAX_PROBES = 6
+#: Modes whose argv the probe can reshape (no references, no extend / audio plans).
+_H3_SMALLER_MODES = ("t2v", "i2v")
+_H3_CHAIN_FLAGS = ("--chain-windows", "--chain-total-frames", "--chain-prompts",
+                   "--chain-context-frames", "--seam-colour-frames")
+
+
+def _argv_set(cmd: list[str], flag: str, value) -> None:
+    if flag in cmd:
+        i = cmd.index(flag)
+        if i + 1 < len(cmd):
+            cmd[i + 1] = str(value)
+
+
+def _argv_drop(cmd: list[str], flag: str) -> list[str]:
+    if flag not in cmd:
+        return cmd
+    i = cmd.index(flag)
+    return cmd[:i] + cmd[i + 2:]
+
+
+def h3_smaller_candidates(tier_key: str) -> list[str]:
+    """Smaller cells of the same clip, most like it first: the same length on a smaller
+    canvas, then a shorter length on the same canvas, then shorter and smaller. Only cells
+    this install offers and can render (h3_cell_gate); never Fast HD or the lab dense pass."""
+    cell = H3_TIERS.get(tier_key)
+    if not cell:
+        return []
+    q_order = float((H3_QUALITIES.get(cell["quality"]) or {}).get("order", 99))
+    secs = int(H3_LENGTHS[cell["length"]]["seconds"])
+    lower_q = [q["key"] for q in sorted(
+        (q for q in H3_QUALITIES.values()
+         if q["offered"] and not q.get("fast_hd") and float(q["order"]) < q_order),
+        key=lambda q: float(q["order"]), reverse=True)]
+    shorter = [ln["key"] for ln in sorted(
+        (ln for ln in H3_LENGTHS.values()
+         if ln["offered"] and not ln["dense"] and int(ln["seconds"]) < secs),
+        key=lambda ln: int(ln["seconds"]), reverse=True)]
+    order = ([f"{q}_{cell['length']}" for q in lower_q]
+             + [f"{cell['quality']}_{ln}" for ln in shorter]
+             + [f"{q}_{ln}" for ln in shorter for q in lower_q])
+    out = []
+    for key in order:
+        cand = H3_TIERS.get(key)
+        if cand and key not in out and h3_cell_gate(cand)[0]:
+            out.append(key)
+    return out
+
+
+def h3_argv_for_cell(cmd: list[str], cell: dict) -> list[str]:
+    """The same runner argv reshaped to another cell (canvas, window frames, chain)."""
+    out = list(cmd)
+    _argv_set(out, "--width", cell["width"])
+    _argv_set(out, "--height", cell["height"])
+    _argv_set(out, "--frames", cell["window_frames"])
+    windows = int(cell.get("chain_windows") or 1)
+    if windows <= 1:
+        for flag in _H3_CHAIN_FLAGS:
+            out = _argv_drop(out, flag)
+    else:
+        _argv_set(out, "--chain-windows", windows)
+        _argv_set(out, "--chain-total-frames", cell["frames"])
+    return out
+
+
+def h3_smaller_fit(job: dict | None, cmd: list[str], env: dict | None,
+                   cwd: str | None = None, check=None) -> dict | None:
+    """The first smaller cell the runner admits with the memory free now, as
+    {h3_tier, label, need_gib}; None when nothing smaller fits or the job's shape
+    cannot be reshaped (references, extend, audio plans)."""
+    p = (job or {}).get("params") or {}
+    if str(p.get("mode") or "t2v") not in _H3_SMALLER_MODES or p.get("h3_refs"):
+        return None
+    if "--width" not in cmd or "--frames" not in cmd or "h3_refs_run.py" in " ".join(cmd):
+        return None
+    cur = (h3_compose_tier(p.get("h3_quality"), p.get("h3_length"))
+           or h3_resolve_tier(p.get("h3_tier")))
+    check = check or h3_admission_check
+    for key in h3_smaller_candidates(cur or "")[:H3_SMALLER_MAX_PROBES]:
+        cell = H3_TIERS[key]
+        verdict = check(h3_argv_for_cell(cmd, cell), env, cwd)
+        if verdict.get("verdict") == "ok":
+            return {"h3_tier": key, "label": cell["label"], "need_gib": verdict.get("need_gib")}
+    return None
+
+
+def h3_try_anyway(job: dict | None, cmd: list[str], env: dict, cwd: str | None = None) -> bool:
+    """The person pressed Try anyway on a memory refusal: when the runner would say
+    "busy", tell it the memory it needs is free (H3_SIMULATE_AVAILABLE_GB) so it starts.
+    "cannot" (the Mac can never hold it) is left alone: the run refuses in its own words.
+    Returns True when the override was applied."""
+    if "--low-memory" not in cmd or not _h3_runner_has_flag("--admission-only"):
+        return False
+    check = h3_admission_check(cmd, env, cwd)
+    if check.get("verdict") != "busy" or check.get("need_gib") is None:
+        return False
+    env["H3_SIMULATE_AVAILABLE_GB"] = f"{float(check['need_gib']) + 0.25:.2f}"
+    if job is not None:
+        job["mem_override"] = True
+    need, free = _h3_mem_pair_words(check["need_gib"], check["free_gib"])
+    push(f"[h3] Try anyway: starting with {free.strip(' and') or 'less memory free'} "
+         f"(it needs {need}). macOS may make room by compressing memory; the render "
+         "can be slower, and stops if the Mac runs out.")
+    return True
 
 
 def h3_memory_hold(job: dict | None, cmd: list[str], env: dict | None,
@@ -44731,8 +47907,16 @@ def h3_memory_hold(job: dict | None, cmd: list[str], env: dict | None,
             _raise_if_cancelled(job, "the H3 render")
             apps = memory_top_apps()
             if clock() - t0 >= H3_BUSY_WAIT_S:
+                smaller = None
+                try:
+                    smaller = h3_smaller_fit(job, cmd, env, cwd)
+                except Exception:                                  # noqa: BLE001
+                    smaller = None
+                if job is not None and smaller:
+                    job["h3_smaller"] = {"h3_tier": smaller["h3_tier"], "label": smaller["label"]}
                 raise RenderRefused("memory_low", h3_busy_refusal_message(
-                    check["need_gib"], check["free_gib"], apps, longer=longer))
+                    check["need_gib"], check["free_gib"], apps, longer=longer,
+                    smaller_label=(smaller or {}).get("label")))
             if job is not None:
                 need, free = check["need_gib"], check["free_gib"]
                 if need is not None and free is not None:
@@ -44804,7 +47988,7 @@ def run_h3_job_inner(job: dict) -> None:
                 "Hailuo H3 is still getting ready on this Mac. Render on LTX for "
                 "now; Hailuo H3 turns on by itself when it is ready."
                 if paths["weights_ok"] else
-                "Hailuo H3 isn't downloaded yet. " + H3_MAC_GET)
+                "Hailuo H3 isn't downloaded yet. " + h3_mac_get())
         raise RuntimeError(
             ("The Hailuo H3 weights are on disk but the engine needs repair — "
              if paths["repairable"] else
@@ -44819,7 +48003,7 @@ def run_h3_job_inner(job: dict) -> None:
                 ". Install it from the Phosphene sidebar in Pinokio "
                 "('Install Hailuo H3'), or point LTX_H3_ROOT / LTX_H3_MODELS at "
                 "an existing checkout.",
-                ". Hailuo H3 isn't downloaded yet. " + H3_MAC_GET)))
+                ". Hailuo H3 isn't downloaded yet. " + h3_mac_get())))
     if mode not in H3_MODES:
         raise RenderRefused(
             "h3_mode",
@@ -45066,14 +48250,29 @@ def run_h3_job_inner(job: dict) -> None:
                 + _h3_runner_behind("--lora", paths["runner"],
                                     "Or turn Turbo off."))
         turbo_paths = h3_turbo_paths()
-        if not turbo_paths["files_ok"]:
+        if not turbo_paths["files_ok"] and h3_speed_adapter_first_use("turbo"):
+            # First use: install_h3.js no longer builds the adapter. Fetch it
+            # now (same script, same bytes); a failure renders without Turbo
+            # at this shape's own step count and says why.
+            _ok, _why = _h3_fetch_adapter_for_render(job, push, "turbo")
+            turbo_paths = h3_turbo_paths()
+            if not (_ok and turbo_paths["files_ok"]):
+                turbo = False
+                p["h3_turbo"] = False
+                turbo_paths = {}
+                steps = int(p.get("h3_steps") or tier["steps"])
+                push(f"[h3] Turbo OFF for this render: its adapter could not be "
+                     f"downloaded ({_why or 'not on disk'}). Rendering at this "
+                     f"shape's own {steps} sigma points ({steps - 1} forwards); the "
+                     f"next Turbo render tries the download again.")
+        if turbo and not turbo_paths["files_ok"]:
             raise RuntimeError(
                 "Turbo's adapter isn't on disk: "
                 + "; ".join(turbo_paths["missing"])
                 + f". Expected under {turbo_paths['dir']} — turn Turbo off, or "
                   f"install {H3_TURBO_V4_FILE} (or {H3_TURBO_LORA_FILE}, or the safe "
                   f"folded v0.1 fallback) under {turbo_paths['dir']}.")
-        if h3_turbo_adaln_state(turbo_paths) == "no_embedder":
+        if turbo and h3_turbo_adaln_state(turbo_paths) == "no_embedder":
             # An adapter downloaded before the adaLN companion came back.
             # ~60 MB, once: a failure is remembered (retried after a cooldown
             # or from the Turbo install button), and the render runs without
@@ -45087,7 +48286,8 @@ def run_h3_job_inner(job: dict) -> None:
                     job=job, **{**kw, "timeout": 300}))
             _raise_if_cancelled(job, "the H3 render")
             turbo_paths = h3_turbo_paths()
-        steps = h3_turbo_steps(turbo_paths)
+        if turbo:
+            steps = h3_turbo_steps(turbo_paths)
 
     # ---- Speed "Fast": TaoMate 3-step adapter + its sigma ladder ----------
     # make_job resolved it; re-check here for the same reason as Turbo (a
@@ -45152,13 +48352,28 @@ def run_h3_job_inner(job: dict) -> None:
             push(f"[h3] {H3_V13_NAME} at video shift 12 - this runner has no "
                  f"--video-shift yet (shift {H3_V13_VIDEO_SHIFT} after an H3 runner update).")
         v13_paths = h3_v13_paths()
-        if not v13_paths["files_ok"]:
+        if not v13_paths["files_ok"] and h3_speed_adapter_first_use("v13"):
+            # First use: install_h3.js no longer builds v1.3. Fetch it now
+            # (fetch_h3_v13.py, same bytes); a failure renders Best on its own
+            # sampler and says why - this render is still a valid Best.
+            _ok, _why = _h3_fetch_adapter_for_render(job, push, "v13")
+            v13_paths = h3_v13_paths()
+            if not (_ok and v13_paths["files_ok"]):
+                v13 = False
+                p["h3_v13"] = False
+                v13_paths = {}
+                steps = int(p.get("h3_steps") or tier["steps"])
+                push(f"[h3] {H3_V13_NAME} could not be downloaded ({_why or 'not on disk'}) - "
+                     f"rendering Best on its own {steps} sigma points ({steps - 1} forwards); "
+                     f"the next Best at High render tries the download again.")
+        if v13 and not v13_paths["files_ok"]:
             raise RuntimeError(
                 f"The {H3_V13_NAME} adapter isn't on disk: "
                 + "; ".join(v13_paths["missing"])
                 + f". Expected under {v13_paths['dir']} - pin a Steps count "
                   f"under Best, or get it from the Speed row.")
-        steps = H3_V13_STEPS
+        if v13:
+            steps = H3_V13_STEPS
 
     # ---- Pika H3 Flex (6 forwards, re-noise sampler) ----------------------
     # Pika H3 Flex running natively on Apple Silicon (MLX). make_job resolved
@@ -45456,7 +48671,14 @@ def run_h3_job_inner(job: dict) -> None:
     # else about the argv is identical.
     if chain_prompts_path is None:
         cmd.append(prompt)
-    _dit_kind, _dit_q8 = h3_dit_choice()
+    # Hailuo H3 small pack (h3_pack_choice): the Q6 video model and the Gemma text
+    # adapter through scripts/h3_small/run.py. The full path below is unchanged.
+    _pack_kind = h3_pack_choice()
+    _small = h3_pack_state(_pack_kind) if _pack_kind in ("small", "q4") else None
+    if _small is not None:
+        _dit_kind, _dit_q8 = "q6", Path(_small["dit"])
+    else:
+        _dit_kind, _dit_q8 = h3_dit_choice()
     if _dit_kind == "bf16" and \
             str(get_settings().get("h3_dit") or "auto").strip().lower() != "bf16":
         # AUTO wanted the compact engine and there is none on disk. Installs
@@ -45468,12 +48690,17 @@ def run_h3_job_inner(job: dict) -> None:
              "the compact Q8 engine is not built on this install. Re-run the "
              "H3 engine Install (safe to repeat, ~5 min) to build it and "
              "halve H3's memory.")
-    if _dit_kind == "q8" and \
+    if _dit_kind == "q8" and paths["dit"] is None and \
+            str(get_settings().get("h3_dit") or "auto").strip().lower() == "bf16":
+        push("H3: Settings asks for the full bf16 engine, but its 41 GB source is not on "
+             "this Mac (it was removed to free space after the compact engine was built) "
+             "— rendering with the compact Q8 engine. Settings → Hailuo H3 can download it again.")
+    elif _dit_kind == "q8" and \
             str(get_settings().get("h3_dit") or "auto").strip().lower() == "bf16":
         push(f"H3: Settings asks for the full bf16 engine, but this Mac reports "
              f"{SYSTEM_RAM_GB:.0f} GB and the full engine needs {H3_MIN_RAM_GB:.0f} GB "
              "— rendering with the compact Q8 engine instead.")
-    _dit_path = _dit_q8 if (_dit_kind == "q8" and _dit_q8 is not None) else paths["dit"]
+    _dit_path = _dit_q8 if (_dit_kind in ("q8", "q6") and _dit_q8 is not None) else paths["dit"]
     if refs_pictures:
         _dit_path = refs_paths["pack"]
     cmd += [
@@ -45542,10 +48769,16 @@ def run_h3_job_inner(job: dict) -> None:
         _mem_gb, _wired_gb = h3_memory_budget()
         if _mem_gb > 0:
             cmd += ["--memory-gb", str(_mem_gb), "--wired-gb", str(_wired_gb)]
-    # Low-memory plan (8 Nov 2026): "auto" keeps today's all-in-memory path whenever the
-    # Mac has the room (byte-identical output) and streams instead of swapping when it
-    # does not. Older runners without the flag are left alone.
-    if SYSTEM_RAM_GB < H3_MIN_RAM_GB and _h3_runner_has_flag("--low-memory"):
+    # Low-memory plan (8 Nov 2026; H75, 23 Nov 2026: extended to 64 GB+ Macs on
+    # sharded Q8/References packs): "auto" keeps today's all-in-memory path
+    # whenever the Mac has the room (byte-identical output, zero overhead),
+    # streams instead of OOMing when other apps hold RAM, runs h3_memory_hold
+    # admission, and enables the runner's 1-tile VAE decode OOM retry.
+    # Single-file bf16 checkpoints stay off --low-memory because
+    # memory_plan.checkpoint_sizes only reads sharded directories.
+    _h3_lowmem_streamable = bool(_dit_kind in ("q8", "q6") or refs_pictures)
+    if ((SYSTEM_RAM_GB < H3_MIN_RAM_GB or _h3_lowmem_streamable)
+            and _h3_runner_has_flag("--low-memory")):
         cmd += ["--low-memory", "auto"]
     # The runner checks a cache entry against the prompt IT encodes: the
     # positional prompt, or window 1's prompt on the shot-list path (it turns
@@ -45557,6 +48790,9 @@ def run_h3_job_inner(job: dict) -> None:
                   if (chain_prompts_path is not None and chain_prompts) else prompt)
     # (References: the pictures are part of what is encoded, so no prompt cache.)
     _pc = h3_prompt_cache_path(_pc_prompt, first_frame) if (h3_supports_prompt_cache() and not refs_pictures) else None
+    if _pc is not None and _small is not None:
+        # The small pack's text rows are not the full encoder's: its entries get their own key.
+        _pc = h3_prompt_cache_path(_pc_prompt, first_frame, salt=h3_small_cache_salt(_small))
     if _pc is not None:
         # Prune BEFORE the render, so the entry this run is about to write is
         # never the one evicted.
@@ -45744,6 +48980,17 @@ def run_h3_job_inner(job: dict) -> None:
             p["h3_lora_qkv"].append({"path": str(_pp), "qkv_rows": _qkv})
             cmd += ["--lora", f"{_run_pp}:{_ps:g}"]
 
+    if _small is not None:
+        if (_small["pictures"] == "full-encoder" and _small["encoder"] is None
+                and h3_cmd_has_pictures(cmd)):
+            raise RenderRefused("h3_text_encoder", h3_small_picture_refusal_message())
+        cmd = h3_small_argv(cmd, str(paths["python"]), _small, swap_dit=not refs_pictures)
+        if _small.get("kind") == "q4":
+            push("[h3] Hailuo H3 Compact pack: Q6 video model, text read by the H3 text encoder "
+                 "at 4-bit (pictures included)")
+        else:
+            push(f"[h3] Hailuo H3 small pack: Q6 video model, text read by the LTX-2.5 text "
+                 f"encoder + adapter (pictures: {_small['pictures']})")
     env = os.environ.copy()
     # The runner pipes raw RGB into `ffmpeg` from PATH (minimax_h3_mlx.media);
     # Pinokio's bundled binary is not on the default PATH.
@@ -45787,6 +49034,7 @@ def run_h3_job_inner(job: dict) -> None:
     push(f"[h3] {tier['label']} · {width}×{height} · {frames}f · "
          f"{steps} sigma points ({steps - 1} forwards) · seed {seed}"
          + (" · Q8 DiT (low-RAM)" if _dit_kind == "q8" else "")
+         + (" · small pack (Q6 DiT)" if _dit_kind == "q6" else "")
          + (" · Turbo (4-step distill LoRA)" if turbo else "")
          + (f" · Fast, 3 steps (TaoMate adapter {tristep_paths['version']}, "
             f"σ subset {H3_TRISTEP_SIGMA_SUBSET})" if tristep else "")
@@ -45894,257 +49142,285 @@ def run_h3_job_inner(job: dict) -> None:
     # above (the companion fetch, the reference crop) ends the job here.
     _raise_if_cancelled(job, "the H3 render")
     # A small Mac whose memory other apps hold right now waits here (Now card
-    # says what to quit) instead of failing this job and the queue behind it.
+    # says what to quit) instead of failing this job and the queue behind it -
+    # unless the person pressed Try anyway on that refusal (h3_try_anyway).
+    if str(p.get("h3_mem_override") or "") == "on":
+        h3_try_anyway(job, cmd, env, str(H3_ROOT))
     h3_memory_hold(job, cmd, env, str(H3_ROOT))
     if h3_gpu_steps_env(env):
         _gpu_steps_note(job)
         push(f"[gpu] {GPU_STEPS_NOTE[0].upper()}{GPU_STEPS_NOTE[1:]}.")
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(H3_ROOT),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True, errors="replace",
-            bufsize=1,
-            # Own process group so /stop can take down caffeinate + python +
-            # the ffmpeg it pipes into with one killpg.
-            start_new_session=True,
-        )
-        with LOCK:
-            STATE["pid"] = proc.pid
-        # Registered and checked against Stop in ONE lock section, so a Stop
-        # racing this spawn either finds the pgid or is found by it.
-        _register_job_pgid("h3_pgid", proc.pid, job)
-        # Crash guard — see reap_orphan_subprocesses(). start_new_session means
-        # a SIGKILLed panel leaves this 40 GiB render running; the next boot
-        # reaps it from this file before the queue resumes the same job.
-        _proc_guard_write("h3", proc.pid, os.getpgid(proc.pid),
-                          note=f"job {job['id']}")
-        assert proc.stdout is not None
-        # IDLE DEADLINE. A child that is alive but silent — SIGSTOP, or a
-        # machine so deep in swap that no denoise step ever completes — used
-        # to block this read forever: the job showed its last progress line
-        # for the rest of the session and no analytics event was ever
-        # emitted. Denoise steps print continuously (the slowest measured
-        # step is ~2 min on a chained window), so 20 minutes of total
-        # silence is not patience, it is a hang. select() on the raw fd
-        # costs nothing when output is flowing.
-        import selectors as _selectors
-        _sel = _selectors.DefaultSelector()
-        _sel.register(proc.stdout, _selectors.EVENT_READ)
-        _h3_lowmem = "--low-memory" in cmd
-        _h3_idle_limit = h3_idle_limit_sec(
-            _modeled_per_step, _decode_est, low_memory=_h3_lowmem)
+    for _h3_attempt in range(2):
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(H3_ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True, errors="replace",
+                bufsize=1,
+                # Own process group so /stop can take down caffeinate + python +
+                # the ffmpeg it pipes into with one killpg.
+                start_new_session=True,
+            )
+            with LOCK:
+                STATE["pid"] = proc.pid
+            # Registered and checked against Stop in ONE lock section, so a Stop
+            # racing this spawn either finds the pgid or is found by it.
+            _register_job_pgid("h3_pgid", proc.pid, job)
+            # Crash guard — see reap_orphan_subprocesses(). start_new_session means
+            # a SIGKILLed panel leaves this 40 GiB render running; the next boot
+            # reaps it from this file before the queue resumes the same job.
+            _proc_guard_write("h3", proc.pid, os.getpgid(proc.pid),
+                              note=f"job {job['id']}")
+            assert proc.stdout is not None
+            # IDLE DEADLINE. A child that is alive but silent — SIGSTOP, or a
+            # machine so deep in swap that no denoise step ever completes — used
+            # to block this read forever: the job showed its last progress line
+            # for the rest of the session and no analytics event was ever
+            # emitted. Denoise steps print continuously (the slowest measured
+            # step is ~2 min on a chained window), so 20 minutes of total
+            # silence is not patience, it is a hang. select() on the raw fd
+            # costs nothing when output is flowing.
+            import selectors as _selectors
+            _sel = _selectors.DefaultSelector()
+            _sel.register(proc.stdout, _selectors.EVENT_READ)
+            _h3_lowmem = "--low-memory" in cmd
+            _h3_idle_limit = h3_idle_limit_sec(
+                _modeled_per_step, _decode_est, low_memory=_h3_lowmem)
 
-        def _h3_lines():
-            buf = b""
-            try:
-                while True:
-                    if not _sel.select(timeout=_h3_idle_limit):
+            def _h3_lines():
+                buf = b""
+                try:
+                    while True:
+                        if not _sel.select(timeout=_h3_idle_limit):
+                            try:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                pass
+                            _mins = max(1, int(round(_h3_idle_limit / 60.0)))
+                            _where = f" during {phase_label}" if phase_label else ""
+                            raise RuntimeError(
+                                f"H3 render timed out — no output for {_mins} minutes{_where}, so "
+                                "the process was stopped. The cause is unknown. "
+                                "Try again. If it happens again, try a shorter clip "
+                                "or smaller size and use Report a bug.")
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                        if not chunk:
+                            if buf:
+                                yield buf.decode("utf-8", "replace")
+                            return
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            yield line.decode("utf-8", "replace") + "\n"
+                finally:
+                    try:
+                        _sel.close()
+                    except Exception:                                    # noqa: BLE001
+                        pass
+
+            # The last few lines the engine printed ride on the failure message
+            # (fleet 2026-09-03: 20 H3 failures on one release all read
+            # "exited with code 1 — see the log above", which analytics cannot
+            # see and users rarely paste). Traceback tails are what we want.
+            # Deep enough to hold a whole Python traceback's tail: the line that
+            # names the exception can sit several lines above the last one.
+            # 40, not 14: nanobind prints its whole accepted-signature block
+            # under the exception, which pushed every `File "...", line N`
+            # frame out of the window — so the fleet got an exception with no
+            # line of code behind it (4.14.3 `repeat()` I2V crashes).
+            _h3_tail: collections.deque = collections.deque(maxlen=40)
+            for raw in _h3_lines():
+                line = raw.rstrip("\n")
+                if not line.strip():
+                    continue
+                if m5_receipts.consume(job, line):
+                    continue
+                push(f"[h3] {line}")
+                _h3_tail.append(line.strip())
+                m_window = window_rx.match(line.strip())
+                if m_window:
+                    _prev_window = cur_window
+                    try:
+                        cur_window = max(1, int(m_window.group(1)))
+                        tot_windows = max(cur_window, int(m_window.group(2)))
+                    except (TypeError, ValueError):
+                        pass
+                    # Reset the per-window clocks: the step counter restarts at 1
+                    # for every window, and the denoise clock has to restart with
+                    # it or the ETA prices this window off the previous one's load.
+                    denoise_t0 = None
+                    last_step = 0
+                    # H3-11 (plain chained windows, not a One Shot): the runner
+                    # writes ONE file for the whole chain and has no per-window
+                    # checkpoint API, so the only boundary this panel can act on
+                    # is "a new window just started in the log" — the window
+                    # before it is as done as this engine is ever going to report.
+                    # /stop/after_part sets `stop_after_part` on the live job;
+                    # honour it here, at the FIRST window transition seen after
+                    # it was set, by asking the whole process group to stop.
+                    # SIGTERM, not the hard-stop's immediate kill — ffmpeg is
+                    # piped raw frames and needs the signal to flush and close
+                    # the moov atom on whatever windows it already muxed. What
+                    # lands at out_path afterward is checked below and, if
+                    # playable, published instead of thrown away.
+                    if (cur_window > _prev_window and cur_window > 1
+                            and job.get("stop_after_part") and not _stop_after_window_sent):
+                        _stop_after_window_sent = True
+                        push(f"[h3] stop-after-window requested — asking the engine to stop "
+                             f"before window {cur_window} of {tot_windows} (window "
+                             f"{_prev_window} already rendered)")
                         try:
-                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                         except (ProcessLookupError, PermissionError, OSError):
                             pass
-                        _mins = max(1, int(round(_h3_idle_limit / 60.0)))
-                        _where = f" during {phase_label}" if phase_label else ""
-                        raise RuntimeError(
-                            f"H3 render timed out — no output for {_mins} minutes{_where}, so "
-                            "the process was stopped. The cause is unknown. "
-                            "Try again. If it happens again, try a shorter clip "
-                            "or smaller size and use Report a bug.")
-                    chunk = os.read(proc.stdout.fileno(), 65536)
-                    if not chunk:
-                        if buf:
-                            yield buf.decode("utf-8", "replace")
-                        return
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        yield line.decode("utf-8", "replace") + "\n"
-            finally:
-                try:
-                    _sel.close()
-                except Exception:                                    # noqa: BLE001
-                    pass
-
-        # The last few lines the engine printed ride on the failure message
-        # (fleet 2026-09-03: 20 H3 failures on one release all read
-        # "exited with code 1 — see the log above", which analytics cannot
-        # see and users rarely paste). Traceback tails are what we want.
-        # Deep enough to hold a whole Python traceback's tail: the line that
-        # names the exception can sit several lines above the last one.
-        # 40, not 14: nanobind prints its whole accepted-signature block
-        # under the exception, which pushed every `File "...", line N`
-        # frame out of the window — so the fleet got an exception with no
-        # line of code behind it (4.14.3 `repeat()` I2V crashes).
-        _h3_tail: collections.deque = collections.deque(maxlen=40)
-        for raw in _h3_lines():
-            line = raw.rstrip("\n")
-            if not line.strip():
-                continue
-            push(f"[h3] {line}")
-            _h3_tail.append(line.strip())
-            m_window = window_rx.match(line.strip())
-            if m_window:
-                _prev_window = cur_window
-                try:
-                    cur_window = max(1, int(m_window.group(1)))
-                    tot_windows = max(cur_window, int(m_window.group(2)))
-                except (TypeError, ValueError):
-                    pass
-                # Reset the per-window clocks: the step counter restarts at 1
-                # for every window, and the denoise clock has to restart with
-                # it or the ETA prices this window off the previous one's load.
-                denoise_t0 = None
-                last_step = 0
-                # H3-11 (plain chained windows, not a One Shot): the runner
-                # writes ONE file for the whole chain and has no per-window
-                # checkpoint API, so the only boundary this panel can act on
-                # is "a new window just started in the log" — the window
-                # before it is as done as this engine is ever going to report.
-                # /stop/after_part sets `stop_after_part` on the live job;
-                # honour it here, at the FIRST window transition seen after
-                # it was set, by asking the whole process group to stop.
-                # SIGTERM, not the hard-stop's immediate kill — ffmpeg is
-                # piped raw frames and needs the signal to flush and close
-                # the moov atom on whatever windows it already muxed. What
-                # lands at out_path afterward is checked below and, if
-                # playable, published instead of thrown away.
-                if (cur_window > _prev_window and cur_window > 1
-                        and job.get("stop_after_part") and not _stop_after_window_sent):
-                    _stop_after_window_sent = True
-                    push(f"[h3] stop-after-window requested — asking the engine to stop "
-                         f"before window {cur_window} of {tot_windows} (window "
-                         f"{_prev_window} already rendered)")
+                m_phase = phase_rx.match(line.strip())
+                if m_phase:
+                    raw_phase = m_phase.group(1).strip()
+                    # `w2_joint_denoise` → `joint_denoise` on a chained run.
+                    bare_phase = window_prefix_rx.sub("", raw_phase)
+                    phase_label = {
+                        "text_encode_q8": "Encoding prompt (Q8 text encoder)",
+                        "text_cache_load": "Loading cached prompt embedding",
+                        "keyframe_encode": "Encoding first frame",
+                        "dit_load_bf16": "Loading H3 transformer (bf16)",
+                        "dit_load_q8": "Loading H3 transformer (Q8)",
+                        "dit_load_q4": "Loading H3 transformer (Q4)",
+                        "adaln_cache_and_noise": "Building AdaLN cache",
+                        "joint_denoise": "Denoising video + audio",
+                        "video_vae_decode": "Decoding video",
+                        "audio_vae_decode": "Decoding audio",
+                        "encode_mux": "Encoding mp4",
+                        "stitch": "Stitching windows",
+                    }.get(bare_phase, bare_phase)
+                    if bare_phase == "joint_denoise":
+                        denoise_t0 = time.time()
+                m_step = step_rx.match(line.strip())
+                if m_step:
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                    except (ProcessLookupError, PermissionError, OSError):
+                        last_step = int(m_step.group(1))
+                        total_steps = max(1, int(m_step.group(2)))
+                    except (TypeError, ValueError):
                         pass
-            m_phase = phase_rx.match(line.strip())
-            if m_phase:
-                raw_phase = m_phase.group(1).strip()
-                # `w2_joint_denoise` → `joint_denoise` on a chained run.
-                bare_phase = window_prefix_rx.sub("", raw_phase)
-                phase_label = {
-                    "text_encode_q8": "Encoding prompt (Q8 text encoder)",
-                    "text_cache_load": "Loading cached prompt embedding",
-                    "keyframe_encode": "Encoding first frame",
-                    "dit_load_bf16": "Loading H3 transformer (bf16)",
-                    "dit_load_q8": "Loading H3 transformer (Q8)",
-                    "dit_load_q4": "Loading H3 transformer (Q4)",
-                    "adaln_cache_and_noise": "Building AdaLN cache",
-                    "joint_denoise": "Denoising video + audio",
-                    "video_vae_decode": "Decoding video",
-                    "audio_vae_decode": "Decoding audio",
-                    "encode_mux": "Encoding mp4",
-                    "stitch": "Stitching windows",
-                }.get(bare_phase, bare_phase)
-                if bare_phase == "joint_denoise":
-                    denoise_t0 = time.time()
-            m_step = step_rx.match(line.strip())
-            if m_step:
-                try:
-                    last_step = int(m_step.group(1))
-                    total_steps = max(1, int(m_step.group(2)))
-                except (TypeError, ValueError):
-                    pass
-            elapsed = time.time() - t0
-            # Denoise dominates wall time; give it the 5–92% band so the bar
-            # doesn't sit at 0 through a 30 s model load and then jump. On a
-            # chained run the band is split evenly across windows — each window
-            # is the same shape and measured within 0.3% of the others, so
-            # "window 2 of 3, step 4/8" is a real fraction of the whole clip.
-            win_span = 87.0 / float(tot_windows)
-            win_base = 5.0 + win_span * (cur_window - 1)
-            win_tag = f"Window {cur_window}/{tot_windows} · " if tot_windows > 1 else ""
-            post = bool(last_step) and bare_phase in _H3_POST_PHASES
-            if last_step:
-                pct = win_base + win_span * (last_step / float(total_steps))
-                spent = elapsed if denoise_t0 is None else max(0.0, time.time() - denoise_t0)
-                per_step = spent / max(1, last_step)
-                _h3_idle_limit = max(
-                    _h3_idle_limit,
-                    h3_idle_limit_sec(_modeled_per_step, _decode_est,
-                                      low_memory=_h3_lowmem,
-                                      measured_step_sec=per_step))
-                # H3-04: pace check. Needs a couple of steps before the
-                # measured per-step time means anything (the first step
-                # after a phase change often carries residual setup cost).
-                _slow_pace = (last_step >= 2 and _modeled_per_step > 0
-                             and per_step > _modeled_per_step * 1.5)
-                # Remaining steps in this window, plus every step of every
-                # window still to come — and the decodes still owed, so the
-                # clock does not read 0 through a minutes-long VAE decode.
-                later = tot_windows - cur_window
-                left = (total_steps - last_step) + total_steps * later
-                # Each window still to come also pays its staged loads, prompt
-                # encode and adaLN build before its first step (H3_LOAD_SEC in
-                # the cost model); leaving them out undersold a 15 s clip.
-                eta = max(0.0, left * per_step
-                          + _load_est * later
-                          + _decode_est * (later + (1 if not post
-                                                    or bare_phase == "video_vae_decode"
-                                                    else 0)))
-                label = (f"{win_tag}{phase_label}" if post else
-                         f"{win_tag}{phase_label} · step {last_step} / {total_steps}")
-            else:
-                pct = max(3.0, win_base)
-                # H3-23: counts down from the cell's own estimate rather
-                # than sitting on a hardcoded 0.0 (which the client reads
-                # as falsy and shows no ETA at all for).
-                eta = max(0.0, _load_eta_seed - elapsed)
-                label = f"{win_tag}{phase_label}"
-                _slow_pace = False
-            # H3-04: "expected 18, waited 43+" (Pinokio, 2026-09-20) matched a
-            # Standard 10s on an M4 Pro 48 GB exactly — the render was
-            # quietly running Best (2.6x Fast's price on that cell) with no
-            # sign of it anywhere on screen, AND running slower than even
-            # Best's own estimate (memory pressure). Named here so the Now
-            # card can say both: which speed is actually rendering, and
-            # whether it is keeping pace with what that speed promised.
-            _pace_note = ""
-            if _slow_pace:
-                _fast_alt = tier.get("tristep_min")
-                _pace_note = "running slower than estimated — may be swapping"
-                if not tristep and _fast_alt is not None:
-                    _pace_note += f"; Fast would take about {_fmt_eta(_fast_alt)}"
+                elapsed = time.time() - t0
+                # Denoise dominates wall time; give it the 5–92% band so the bar
+                # doesn't sit at 0 through a 30 s model load and then jump. On a
+                # chained run the band is split evenly across windows — each window
+                # is the same shape and measured within 0.3% of the others, so
+                # "window 2 of 3, step 4/8" is a real fraction of the whole clip.
+                win_span = 87.0 / float(tot_windows)
+                win_base = 5.0 + win_span * (cur_window - 1)
+                win_tag = f"Window {cur_window}/{tot_windows} · " if tot_windows > 1 else ""
+                post = bool(last_step) and bare_phase in _H3_POST_PHASES
+                if last_step:
+                    pct = win_base + win_span * (last_step / float(total_steps))
+                    spent = elapsed if denoise_t0 is None else max(0.0, time.time() - denoise_t0)
+                    per_step = spent / max(1, last_step)
+                    _h3_idle_limit = max(
+                        _h3_idle_limit,
+                        h3_idle_limit_sec(_modeled_per_step, _decode_est,
+                                          low_memory=_h3_lowmem,
+                                          measured_step_sec=per_step))
+                    # H3-04: pace check. Needs a couple of steps before the
+                    # measured per-step time means anything (the first step
+                    # after a phase change often carries residual setup cost).
+                    _slow_pace = (last_step >= 2 and _modeled_per_step > 0
+                                 and per_step > _modeled_per_step * 1.5)
+                    # Remaining steps in this window, plus every step of every
+                    # window still to come — and the decodes still owed, so the
+                    # clock does not read 0 through a minutes-long VAE decode.
+                    later = tot_windows - cur_window
+                    left = (total_steps - last_step) + total_steps * later
+                    # Each window still to come also pays its staged loads, prompt
+                    # encode and adaLN build before its first step (H3_LOAD_SEC in
+                    # the cost model); leaving them out undersold a 15 s clip.
+                    eta = max(0.0, left * per_step
+                              + _load_est * later
+                              + _decode_est * (later + (1 if not post
+                                                        or bare_phase == "video_vae_decode"
+                                                        else 0)))
+                    label = (f"{win_tag}{phase_label}" if post else
+                             f"{win_tag}{phase_label} · step {last_step} / {total_steps}")
+                else:
+                    pct = max(3.0, win_base)
+                    # H3-23: counts down from the cell's own estimate rather
+                    # than sitting on a hardcoded 0.0 (which the client reads
+                    # as falsy and shows no ETA at all for).
+                    eta = max(0.0, _load_eta_seed - elapsed)
+                    label = f"{win_tag}{phase_label}"
+                    _slow_pace = False
+                # H3-04: "expected 18, waited 43+" (Pinokio, 2026-09-20) matched a
+                # Standard 10s on an M4 Pro 48 GB exactly — the render was
+                # quietly running Best (2.6x Fast's price on that cell) with no
+                # sign of it anywhere on screen, AND running slower than even
+                # Best's own estimate (memory pressure). Named here so the Now
+                # card can say both: which speed is actually rendering, and
+                # whether it is keeping pace with what that speed promised.
+                _pace_note = ""
+                if _slow_pace:
+                    _fast_alt = tier.get("tristep_min")
+                    _pace_note = "running slower than estimated — may be swapping"
+                    if not tristep and _fast_alt is not None:
+                        _pace_note += f"; Fast would take about {_fmt_eta(_fast_alt)}"
+                with LOCK:
+                    cur = STATE.get("current")
+                    if cur and cur.get("id") == job["id"]:
+                        cur["progress"] = {
+                            "phase": ("decode" if post else
+                                      "denoise" if last_step else "load"),
+                            "phase_label": label,
+                            "pct": min(99.0, pct),
+                            "elapsed_sec": elapsed,
+                            "eta_sec": eta,
+                            # eta_sec here is the time LEFT, and the Now card
+                            # printed it as "27m 23s / ~18m 21s", which a user read
+                            # as an 18-minute total (Pinokio, 2026-09-20). Handing
+                            # it over as remaining_sec makes the card say
+                            # "27m 23s in · ~18m 21s left". Populated during load
+                            # too now (H3-23) — the seeded cell estimate, not a
+                            # per-step extrapolation, but a real number beats none.
+                            "remaining_sec": eta,
+                            # H3-04: which speed is actually rendering (a Now
+                            # card had no way to show this before) and, when the
+                            # render is running meaningfully slower than even
+                            # that speed's own estimate, why and what would help.
+                            "h3_speed": ("fast" if tristep else "flex" if flex else "flex_turbo" if flex_turbo else "best"),
+                            "h3_pace_warning": _pace_note,
+                            "denoise_step": last_step,
+                            "denoise_total": total_steps,
+                            "window": cur_window,
+                            "window_total": tot_windows,
+                        }
+            rc = proc.wait()
+            proc = None
             with LOCK:
-                cur = STATE.get("current")
-                if cur and cur.get("id") == job["id"]:
-                    cur["progress"] = {
-                        "phase": ("decode" if post else
-                                  "denoise" if last_step else "load"),
-                        "phase_label": label,
-                        "pct": min(99.0, pct),
-                        "elapsed_sec": elapsed,
-                        "eta_sec": eta,
-                        # eta_sec here is the time LEFT, and the Now card
-                        # printed it as "27m 23s / ~18m 21s", which a user read
-                        # as an 18-minute total (Pinokio, 2026-09-20). Handing
-                        # it over as remaining_sec makes the card say
-                        # "27m 23s in · ~18m 21s left". Populated during load
-                        # too now (H3-23) — the seeded cell estimate, not a
-                        # per-step extrapolation, but a real number beats none.
-                        "remaining_sec": eta,
-                        # H3-04: which speed is actually rendering (a Now
-                        # card had no way to show this before) and, when the
-                        # render is running meaningfully slower than even
-                        # that speed's own estimate, why and what would help.
-                        "h3_speed": ("fast" if tristep else "flex" if flex else "flex_turbo" if flex_turbo else "best"),
-                        "h3_pace_warning": _pace_note,
-                        "denoise_step": last_step,
-                        "denoise_total": total_steps,
-                        "window": cur_window,
-                        "window_total": tot_windows,
-                    }
-        rc = proc.wait()
-        proc = None
-        with LOCK:
-            STATE["pid"] = None
-            STATE["h3_pgid"] = None
-        _proc_guard_clear("h3")
+                STATE["pid"] = None
+                STATE["h3_pgid"] = None
+            _proc_guard_clear("h3")
+        finally:
+            if proc is not None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except (OSError, ProcessLookupError):
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:      # noqa: BLE001
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                with LOCK:
+                    STATE["pid"] = None
+                    STATE["h3_pgid"] = None
+                _proc_guard_clear("h3")
+            # Whatever happened (done, stopped, failed), the runner's mux WAVs are
+            # intermediates. Extend still needs <out>.wav for its splice; it is
+            # dropped after that below.
+            _h3_drop_runner_wavs(out_path, t0, keep_main=(mode == "extend"))
         try:
             # Analytics mem_mode: which memory path the runner took (its metrics file).
             job["mem_mode"] = _h3_mem_mode_from_metrics(metrics_path, "--low-memory" in cmd)
@@ -46196,6 +49472,27 @@ def run_h3_job_inner(job: dict) -> None:
                 job["crash_line"] = _h3_crash_line
                 job["crash_phase"] = _h3_cphase
             if h3_metal_oom_line(list(_h3_tail)):
+                if (_h3_attempt == 0
+                        and _h3_oom_can_retry_lowmem(cmd, job, _h3_lowmem_streamable)):
+                    # H75: a large Mac that started in resident mode and hit Metal OOM
+                    # mid-render (memory contention or a peak pass) retries once in
+                    # streamed low-memory mode (same clip, ~6-9 GB peak).
+                    cmd = _h3_cmd_lowmem_retry(cmd)
+                    job["h3_oom_retried_lowmem"] = True
+                    push("[h3] Hailuo H3 ran out of Metal memory in resident mode — "
+                         "retrying once in low-memory streamed mode (same clip, lower peak).")
+                    try:
+                        metrics_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    _raise_if_cancelled(job, "the H3 render")
+                    h3_memory_hold(job, cmd, env, str(H3_ROOT))
+                    denoise_t0 = None
+                    last_step, cur_window, bare_phase = 0, 1, ""
+                    phase_label = "Loading H3 text encoder"
+                    job.pop("crash_line", None)
+                    job.pop("crash_phase", None)
+                    continue
                 job["crash_line"] = "gpu_oom"
                 job["crash_phase"] = _h3_cphase
                 # Fleet 18 Nov: Metal "Insufficient Memory" on 16 GB Macs making
@@ -46267,27 +49564,8 @@ def run_h3_job_inner(job: dict) -> None:
                 f"H3 render exited with code {rc}"
                 + (f" — last line: {_last[:220]}" if _last else "")
                 + f" (see the log above; metrics at {metrics_path}).")
-    finally:
-        if proc is not None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (OSError, ProcessLookupError):
-                pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:      # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
-            with LOCK:
-                STATE["pid"] = None
-                STATE["h3_pgid"] = None
-            _proc_guard_clear("h3")
-        # Whatever happened (done, stopped, failed), the runner's mux WAVs are
-        # intermediates. Extend still needs <out>.wav for its splice; it is
-        # dropped after that below.
-        _h3_drop_runner_wavs(out_path, t0, keep_main=(mode == "extend"))
+        break
+
 
     if not out_path.is_file():
         raise RuntimeError(
@@ -50026,7 +53304,7 @@ def run_job_inner(job: dict) -> None:
 
     # T2V/I2V resolution clamp — only applies on the base tier (< 48 GB).
     # Standard / high / pro tiers pass full user-requested W×H through.
-    t2v_max = tier_max_dim("t2v" if mode == "t2v" else "i2v")
+    t2v_max = ltx_job_canvas_cap("t2v" if mode == "t2v" else "i2v", quality, width, height, model_frames)
     if t2v_max and max(width, height) > t2v_max:
         new_w, new_h = ltx_fit_canvas(width, height, t2v_max)
         push(
@@ -51015,6 +54293,7 @@ _RESTART_BUSY_STATES = frozenset({"running", "starting", "downloading", "buildin
 _RESTART_BUSY_INSTALLS = ("MUSIC_INSTALL", "SPEECH_INSTALL", "ENGINE_REPAIR", "H3_REPAIR",
                           "H3_APP_INSTALL", "H3_APP_RUNNER_STATE")
 _RESTART_BUSY_DOWNLOADS = ("DOWNLOAD", "IMAGE_REPO_DOWNLOAD", "_ph3image_dl_state", "_h3image_dl_state",
+                           "_ming_dl_state",
                            "_h3_turbo_dl_state", "_h3_tristep_dl_state", "_h3_flex_dl_state",
                            "_h3_flex_turbo_dl_state", "_h3_v13_dl_state")
 
@@ -51230,6 +54509,8 @@ def worker_loop() -> None:
                     if (job.get("params") or {}).get("mode") != "image":
                         import ph3_image_service
                         ph3_image_service.evict()
+                        import ming_image_service
+                        ming_image_service.evict()
                     run_job_inner(job)
                     run_job_voice_pass(job)
                     convert_job_voice(job)
@@ -51419,6 +54700,8 @@ def gpu_gate_mark(kind: str) -> None:
     if kind != "image":
         import ph3_image_service
         ph3_image_service.evict()
+        import ming_image_service
+        ming_image_service.evict()
     _GPU_HOLDER = {"kind": str(kind), "since": time.time()}
 
 
@@ -51940,6 +55223,16 @@ def _build_image_engine_config(
     if engine_override == "h3restyle_inline":
         # Restyle a picture on H3: one recipe, the measured one (L55).
         return h3restyle_engine_config()
+    if engine_override in ("ming_standard_inline", "ming_high_inline"):
+        _ming_trans = (str((form or {}).get("ming_transparent") or "").strip().lower()
+                       in ("1", "true", "yes", "on"))
+        _ming_fast_req = (str((form or {}).get("ming_pro_speed") or "").strip().lower()
+                          in ("1", "true", "yes", "on"))
+        return ming_engine_config(
+            "high" if engine_override == "ming_high_inline" else "standard",
+            transparent=_ming_trans,
+            pro_speed=_ming_fast_req,
+        )
     if engine_override == "mock_inline":
         return agent_image_engine.ImageEngineConfig(kind="mock")
     if engine_override == "flux2_klein_inline":
@@ -56136,6 +59429,9 @@ def page(theme: str = "", accept_language: str = "") -> str:
         # {is, iv} once the install source is resolved, else {}: siteLink() adds
         # them to Get Pro / pricing links (docs/ANALYTICS.md "Install source").
         "install": install_source_tags(),
+        # {plan: whop.com/checkout link} from pro_checkout.json: the Pro window's plan buttons carry the
+        # checkout itself as their href (owner, 28 Nov 2026: a plan button never lands on the pricing page).
+        "pro_checkout": pro_checkout_urls(),
         "presets": PRESETS, "aspects": aspect_presets_for_this_mac(),
         "default_image": str(REFERENCE),
         "default_audio": str(AUDIO_DEFAULT),
@@ -56227,6 +59523,11 @@ def page(theme: str = "", accept_language: str = "") -> str:
         # first render_completed), so the first-run card reuses that flag
         # rather than adding a second one that could drift from it.
         "first_run": first_run_now(),
+        "model_choice_due": _routes_models.model_choices.due(sys.modules[__name__]),
+        # Downloads the chooser started and has not finished (also after a
+        # restart): the page shows the small progress chip that reopens it.
+        "model_choice_active": _routes_models.model_choices.read(sys.modules[__name__]).get("state")
+                               in ("queued", "downloading", "paused", "failed"),
         # The starter clip the first-run card queues: sized so it fits this Mac
         # for sure (first_clip_settings).
         "first_clip": first_clip_settings(),
@@ -56422,6 +59723,12 @@ if __name__ == "__main__":
     # still holding 40 GiB of the same GPU.
     reap_orphan_subprocesses()
     _sb_boot_reconcile()
+    # Before any download lane can start again: downloads the last run was in the
+    # middle of when it quit become one gave_up(quit) each (download_events.py).
+    DL_STEPS.sweep()
+    # Registered here, after every module-level atexit hook, so it runs FIRST at exit
+    # (LIFO): the install threads' own Stop-at-exit must read as a quit, not a cancel.
+    atexit.register(DL_STEPS.quitting)
     load_hidden()
     load_queue()
     # Optional separator packages install from the Lip-sync form.
@@ -56439,6 +59746,11 @@ if __name__ == "__main__":
         threading.Thread(target=h3_app_install_resume_loop, daemon=True).start()
     threading.Thread(target=worker_loop, daemon=True).start()
     threading.Thread(target=output_folder_loop, daemon=True, name="phos-outputs-folder").start()
+    # The model chooser's fit table: a signed copy from phosphene.video replaces the
+    # shipped data/model_fit.json when newer. It only changes what is recommended.
+    if model_fit.refresh_enabled():
+        threading.Thread(target=model_fit.loop, args=(STATE_DIR, running_version), daemon=True,
+                         name="phos-model-fit").start()
     if VERSION_CHECK_ENABLED and not _dist.is_mac_app():
         threading.Thread(target=version_check_loop, daemon=True).start()
         threading.Thread(target=app_notice.loop, args=(running_version,), daemon=True).start()
@@ -56464,6 +59776,9 @@ if __name__ == "__main__":
     if _dist.is_mac_app() and any(_deferred_missing(r) for r in video_set_repos()):
         threading.Thread(target=app_models_rescue_loop, daemon=True,
                          name="phos-app-models-rescue").start()
+    # First-run model choices that were downloading when Phosphene quit
+    # carry on where they stopped (a paused queue stays paused).
+    _routes_models.model_choices.resume(sys.modules[__name__], boot=True)
     # Anonymous usage analytics — one app_boot event plus any optional-pack
     # transitions since the last boot, then nothing until a job finishes.
     # Deliberately here in __main__ and not at import time, so `import
