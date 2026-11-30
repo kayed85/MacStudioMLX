@@ -483,6 +483,19 @@ def patch_i18n_py(version_dir: Path):
         print("[+] Patched i18n.py placeholder handling")
     return True
 
+def patch_routes_models(version_dir: Path):
+    path = version_dir / "panel" / "routes_models.py"
+    if not path.is_file():
+        return False
+    content = path.read_text(encoding="utf-8")
+    old_line = 'rec = json.loads((P.STATE_DIR / P.H3_APP_INSTALL_FILE)'
+    new_line = 'rec = P.json.loads((P.STATE_DIR / P.H3_APP_INSTALL_FILE)'
+    if old_line in content:
+        content = content.replace(old_line, new_line, 1)
+        path.write_text(content, encoding="utf-8")
+        print("[+] Patched panel/routes_models.py (P.json.loads)")
+    return True
+
 def install_arabic_catalog(version_dir: Path):
     import shutil
     src = Path("/Users/mk/MacStudioMLX/i18n/studio/ar.json")
@@ -520,6 +533,7 @@ def main():
     patch_stage_js(target_path)
     patch_queue_js(target_path)
     patch_i18n_py(target_path)
+    patch_routes_models(target_path)
     install_arabic_catalog(target_path)
 
     print(f"[✔] All patches applied to {target_path.name}")
