@@ -335,9 +335,18 @@ def patch_index_html(version_dir: Path):
     new_lbl = '<span data-i18n="musicInstrumentalPill.instrumental">Instrumental (No vocals / بدون غناء)</span>'
     if old_lbl in content:
         content = content.replace(old_lbl, new_lbl, 1)
-        path.write_text(content, encoding="utf-8")
         print(f"[+] Patched index.html Instrumental label")
-        return True
+    old_sel = '<option value="auto" selected data-i18n="imgStudioEngine.flux_2_klein_4b">'
+    new_sel = '<option value="auto" data-i18n="imgStudioEngine.flux_2_klein_4b">'
+    if old_sel in content:
+        content = content.replace(old_sel, new_sel, 1)
+        content = content.replace(
+            '<option value="flux3_distilled_q4" data-i18n="imgStudioEngine.flux_3_q4_standard">',
+            '<option value="flux3_distilled_q4" selected data-i18n="imgStudioEngine.flux_3_q4_standard">',
+            1,
+        )
+        print(f"[+] Patched index.html default image engine to FLUX 3 Q4")
+    path.write_text(content, encoding="utf-8")
     return True
 
 def patch_engines_js(version_dir: Path):
