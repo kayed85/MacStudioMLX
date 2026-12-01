@@ -7,9 +7,12 @@ panel/__init__.py for why P is assigned rather than imported.
 """
 from __future__ import annotations
 
+import json
 from urllib.parse import parse_qs
 
 from panel.routes import get, post
+import model_choices
+import model_center
 
 P = None  # the running mlx_ltx_panel module; assigned at wiring time
 
@@ -22,6 +25,7 @@ def post_models_video(h, path, qs, ctype) -> None:
     _lic = P.licence_refusal_for("ltx")
     if _lic:
         h._json(_lic, 451); return
+    model_choices.asked_again(P, "ltx")
     code, payload = P.request_video_models()
     h._json(payload, code)
 
@@ -52,6 +56,7 @@ def post_models_download(h, path, qs, ctype) -> None:
     if not repo:
         h._json({"error": f"unknown repo key: {key!r}. Valid keys: "
                              f"{[r['key'] for r in P._repos()]}"}, 400); return
+    model_choices.asked_again(P, "repo:" + key)
     # A GitHub-release-mirrored pack does not go through `hf` at all
     # (scripts/fetch_pack_release.py is stdlib-only), so a missing hf
     # binary must not block the one lane that never needed it.
@@ -107,6 +112,23 @@ def post_models_download(h, path, qs, ctype) -> None:
 
 @post("/models/remove")
 def post_models_remove(h, path, qs, ctype) -> None:
+    gpu = getattr(P, "_GPU_LOCK", None)
+    if gpu is not None and not gpu.acquire(blocking=False):
+        h._json({"error": "Stop running jobs first."}, 409)
+        return
+    try:
+        # Keep job admission locked until removal completes, including legacy links.
+        with P.LOCK:
+            if P.STATE.get("current") or P.STATE.get("queue") or model_choices.RUNNING.locked():
+                h._json({"error": "Stop queued or running jobs and downloads first."}, 409)
+                return
+            return _post_models_remove_idle(h, path, qs, ctype)
+    finally:
+        if gpu is not None:
+            gpu.release()
+
+
+def _post_models_remove_idle(h, path, qs, ctype) -> None:
     _rb = h._read_form_body()
     if _rb is None:
         return
@@ -218,11 +240,23 @@ def post_models_remove(h, path, qs, ctype) -> None:
                               "when it finishes."}, 409); return
         locks.append(fd)
     try:
+        # 5.0.87 (review): never delete what lives outside this install's folders
+        # (a link into another copy of Phosphene, another app, the user-wide Hugging
+        # Face cache), and report what the disk really gets back: an APFS clone or a
+        # hard link kept elsewhere frees nothing (the same rule as Manage models).
+        # Checked once the writer locks are held, so "a download is using it"
+        # is still the answer while something writes the folder.
+        if targets and model_center.shared_elsewhere(P, targets):
+            h._json({"error": "This model is stored in a folder another copy of Phosphene "
+                              "or another app uses, so it is not removed here.",
+                     "shared_elsewhere": True}, 409); return
+        frees = model_center.measure(targets)[1] if targets else 0
         freed = _remove_targets(h, targets)
     finally:
         P.pack_folder_unlock(locks)
     if freed is None:
         return
+    freed = min(freed, frees)
     P.push(f"[storage] removed {label} — {P._fmt_gb(freed)} freed")
     h._json({"ok": True, "freed": freed, "freed_label": P._fmt_gb(freed),
                 "label": label}); return
@@ -317,9 +351,18 @@ def post_models_repair(h, path, qs, ctype) -> None:
     for _b in _dv_bad:
         if _b.get("repo") == key and _b.get("file") not in bad:
             bad.append(_b["file"])
-    if not bad:
+    # H65: also include missing or wrong-size files (pack_file_ok decides) so
+    # one-click Repair works on an incomplete pack, not only a complete-but-
+    # corrupt one. Only these files are deleted (if partial) and re-downloaded.
+    target = P.Q8_LOCAL_PATH if key == "q8" else P.repo_dir(repo)
+    missing = P.pack_files_missing(P.Path(target), repo)
+    targets = list(dict.fromkeys(bad + missing))
+    if not targets:
         h._json({"ok": True, "nothing_to_repair": True,
-                    "note": f"no corrupt files detected for {key!r}"}); return
+                    "note": f"no missing or corrupt files detected for {key!r}"}); return
+    reason = P.model_path_problem(repo, write=True)
+    if reason:
+        h._json({"error": reason}, 409); return
     # Mac app: the app is fetching this pack itself (app_models.json). Two
     # fetchers writing (or a repair deleting) one folder is not safe - refuse.
     if P.app_models_owns(repo):
@@ -346,7 +389,6 @@ def post_models_repair(h, path, qs, ctype) -> None:
     # 4.19.10 (review): never delete files another process is writing (the
     # Mac app's own download): take the pack folder's one-writer lock for the
     # deletion, and give the slot back when it is held.
-    target = P.Q8_LOCAL_PATH if key == "q8" else P.repo_dir(repo)
     locks = []
     for folder in dict.fromkeys([P.Path(target), P.repo_dir(repo)]):
         fd = P.pack_folder_lock(folder)
@@ -368,7 +410,7 @@ def post_models_repair(h, path, qs, ctype) -> None:
             _dv["bad"] = [b for b in _dv["bad"] if b.get("repo") != key]
     deleted = []
     try:
-        for fname in bad:
+        for fname in targets:
             for cand in {P.Path(target) / fname, P.repo_dir(repo) / fname}:
                 try:
                     if cand.exists():
@@ -382,10 +424,11 @@ def post_models_repair(h, path, qs, ctype) -> None:
         P.pack_folder_unlock(locks)
     with P._INTEGRITY_LOCK:           # bust the cache so the next scan re-checks
         P._INTEGRITY_CACHE["ts"] = 0.0
-    P.push(f"[repair] {key}: deleted {len(deleted)} corrupt/partial file(s) "
-         f"({', '.join(deleted)}) — re-downloading.")
-    P.threading.Thread(target=P._download_thread, args=(repo,), daemon=True).start()
-    h._json({"ok": True, "deleted": deleted, "repo_id": repo["repo_id"]}, 202); return
+    P.push(f"[repair] {key}: re-downloading {len(targets)} file(s) "
+         f"({', '.join(targets)}; removed {len(deleted)} corrupt/partial).")
+    P.threading.Thread(target=P._download_thread, args=(repo, targets), daemon=True).start()
+    h._json({"ok": True, "deleted": deleted, "files": targets,
+             "missing": missing, "repo_id": repo["repo_id"]}, 202); return
 
 
 @post("/music/install")
@@ -493,7 +536,99 @@ def post_h3_app_install(h, path, qs, ctype) -> None:
     _lic = P.licence_refusal_for("h3")
     if _lic:
         h._json(_lic, 451); return
-    code, payload = P.h3_app_install_start("install")
+    # The download option picked on the card (small / compact / full); none keeps the last one.
+    option = (_rb[1].get("option", [""])[0] or "").strip() or None
+    code, payload = P.h3_app_install_start("install", option=option)
+    h._json(payload, code); return
+
+
+@get("/h3/small-switch")
+def get_h3_small_switch(h, parsed) -> None:
+    # Old big H3 install on a 16-48 GB Mac: the small pack download and the big files that
+    # could go afterwards, each with the space the disk really gets back.
+    # target=q4 (Compact) or small (Smallest, the default).
+    target = (parse_qs(parsed.query).get("target", [""])[0] or "").strip().lower()[:8] or None
+    h._json(P.h3_small_switch_status(force=True, target=target)); return
+
+
+@post("/h3/small-switch")
+def post_h3_small_switch(h, path, qs, ctype) -> None:
+    # Start / resume the small pack download for the switch (removes nothing). Licence first.
+    _rb = h._read_form_body()
+    if _rb is None:
+        return
+    _lic = P.licence_refusal_for("h3")
+    if _lic:
+        h._json(_lic, 451); return
+    target = (_rb[1].get("target", [""])[0] or "").strip().lower()[:8] or None
+    code, payload = P.h3_small_switch_start(target)
+    h._json(payload, code); return
+
+
+@post("/h3/small-switch/remove")
+def post_h3_small_switch_remove(h, path, qs, ctype) -> None:
+    # Remove the big files the person ticked (items=text_encoder,compact_engine,source),
+    # only with confirmed=yes and only after the small pack checked out.
+    _rb = h._read_form_body()
+    if _rb is None:
+        return
+    form = _rb[1]
+    items = ",".join(form.get("items", [""])).split(",")
+    target = (form.get("target", [""])[0] or "").strip().lower()[:8] or None
+    code, payload = P.h3_small_switch_remove(items, form.get("confirmed") == ["yes"], target)
+    h._json(payload, code); return
+
+
+@post("/h3/text-encoder")
+def post_h3_text_encoder(h, path, qs, ctype) -> None:
+    # Hailuo H3 small pack: the refusal card's "Download it" for a clip with a picture
+    # when the pack's picture policy is full-encoder. Fetches only the 28.2 GB
+    # ddalcu-q8/text_encoder.safetensors through the H3 fetcher (background; progress
+    # rides /status.h3.text_encoder_download). Same H3 licence screen first (451).
+    _rb = h._read_form_body()
+    if _rb is None:
+        return
+    _lic = P.licence_refusal_for("h3")
+    if _lic:
+        h._json(_lic, 451); return
+    P.h3_status_invalidate()
+    code, payload = P.h3_text_encoder_install(P.push)
+    h._json(payload, code); return
+
+
+@post("/h3/source/retire")
+def post_h3_source_retire(h, path, qs, ctype) -> None:
+    # Smaller installs: remove the 41 GB full-precision H3 source after a fresh
+    # check of the validated compact engine. Background; progress rides
+    # /status.h3.source_retire. Refused (409) unless every condition holds.
+    _rb = h._read_form_body()
+    if _rb is None:
+        return
+    code, payload = P.h3_source_retire_start()
+    h._json(payload, code); return
+
+
+@post("/h3/source/retire/dismiss")
+def post_h3_source_retire_dismiss(h, path, qs, ctype) -> None:
+    # "Keep it": the one-time offer never returns by itself.
+    _rb = h._read_form_body()
+    if _rb is None:
+        return
+    P.h3_source_retire_dismiss()
+    h._json({"ok": True}); return
+
+
+@post("/h3/source/download")
+def post_h3_source_download(h, path, qs, ctype) -> None:
+    # The explicit full-precision engine after its source was freed: one pinned,
+    # resumable, checksummed file. The H3 licence screen comes first (451).
+    _rb = h._read_form_body()
+    if _rb is None:
+        return
+    _lic = P.licence_refusal_for("h3")
+    if _lic:
+        h._json(_lic, 451); return
+    code, payload = P.h3_source_download_start()
     h._json(payload, code); return
 
 
@@ -577,3 +712,156 @@ def post_h3_rewriter_install(h, path, qs, ctype) -> None:
     # The download runs beside renders; the MLX conversion waits its turn on the GPU gate.
     code, payload = P.h3_rewriter.fetch_start(push=P.push, gpu=(_gpu_take, _gpu_give))
     h._json(payload, code); return
+@get("/models/choices")
+def get_model_choices(h, parsed):
+    selected = parse_qs(parsed.query).get("selected", [""])[0]
+    # The Hailuo H3 option the person is looking at (small pack / Compact / Full quality).
+    h3_option = (parse_qs(parsed.query).get("h3_option", [""])[0] or "").strip().lower()[:16] or None
+    try:
+        plan = model_choices.quote(P, selected.split(",") if selected else [], h3_option=h3_option)
+        if parse_qs(parsed.query).get("center") == ["1"]:
+            plan = model_center.inventory(P, plan)
+        else:
+            # The first-run chooser: was Hailuo H3 offered here (once per offer, not per tick).
+            model_choices.shown_event(P, plan)
+        h._json(plan)
+    except ValueError:
+        h._json({"error_code": "selection"}, 400)
+
+
+@post("/models/choices")
+def post_model_choices(h, path, qs, ctype):
+    body = h._read_form_body()
+    if body is None:
+        return
+    _, form = body
+    selected = form.get("selected", [""])[0]
+    try:
+        ids = model_choices.validate(selected.split(",") if selected else [])
+        if any(model_center.disconnected(t) for key in ids for t in model_center.targets(P, key)):
+            h._json({"error_code": "drive", "error": "Drive not connected."}, 409)
+            return
+        # The H3 download option goes to the H3 download before it can start (the queue may
+        # reach H3 first): small = the small pack (h3_app_fetch.py --option small).
+        h3_opt = (form.get("h3_option", [""])[0] or "").strip().lower()
+        h3_opt_prev = None
+        h3_opt_changed = False
+        if "h3" in ids and h3_opt in getattr(P, "H3_APP_OPTIONS", ()):
+            try:
+                rec = P.json.loads((P.STATE_DIR / P.H3_APP_INSTALL_FILE).read_text(encoding="utf-8"))
+                h3_opt_prev = rec.get("option")
+            except (OSError, ValueError, AttributeError):
+                h3_opt_prev = None
+            if not P.h3_app_install_set_option(h3_opt):
+                h._json({"error_code": "option"}, 400)
+                return
+            h3_opt_changed = True
+        # The Hailuo H3 download option the person picked (owner, 29 Nov 2026). Its setting is
+        # applied BEFORE the download starts, so the installer fetches what was picked: the small
+        # pack (h3_pack=small), today's download (Compact, h3_pack=full), or Full quality (same
+        # files, keeps the full-precision master: h3_dit=bf16). Put back if nothing starts.
+        option = (form.get("h3_option", [""])[0] or "").strip().lower()
+        setting = (model_choices.h3_option_setting(option, float(P.SYSTEM_RAM_GB))
+                   if "h3" in ids and option else {})
+        before = {k: P.get_settings().get(k) for k in setting} if setting else {}
+        if setting:
+            P.update_settings(setting)
+        code, payload = model_choices.submit(P, ids,
+                                            skip=form.get("skip", [""])[0] == "1",
+                                            append=form.get("center", [""])[0] == "1",
+                                            h3_option=option if "h3" in ids else None)
+        if code != 202:
+            if h3_opt_changed:
+                P.h3_app_install_set_option(h3_opt_prev)
+            if setting:
+                restore = {k: (v if v is not None else "auto") for k, v in before.items() if k in ("h3_pack", "h3_dit") or v is not None}
+                if restore:
+                    P.update_settings(restore)
+    except ValueError:
+        code, payload = 400, {"error_code": "selection"}
+    h._json(payload, code)
+
+
+@post("/models/choices/pause")
+def post_model_choices_pause(h, path, qs, ctype):
+    body = h._read_form_body()
+    form = body[1] if body else {}
+    model = (form.get("model", [""])[0] or "").strip() or None
+    code, payload = model_choices.pause(P, model=model)
+    h._json(payload, code)
+
+
+@post("/models/choices/resume")
+def post_model_choices_resume(h, path, qs, ctype):
+    body = h._read_form_body()
+    form = body[1] if body else {}
+    model = (form.get("model", [""])[0] or "").strip() or None
+    code, payload = model_choices.resume(P, model=model)
+    h._json(payload, code)
+
+
+@post("/models/choices/repair")
+def post_model_choices_repair(h, path, qs, ctype):
+    body = h._read_form_body()
+    form = body[1] if body else {}
+    model = (form.get("model", [""])[0] or "").strip() or None
+    code, payload = model_choices.repair(P, model=model)
+    h._json(payload, code)
+
+
+@post("/models/choices/speed")
+def post_model_choices_speed(h, path, qs, ctype):
+    """Time a short write and read on one mounted external drive (the chooser's
+    speed line). Only a drive the chooser lists: never an arbitrary path."""
+    body = h._read_form_body()
+    if body is None:
+        return
+    _, form = body
+    where = form.get("drive", [""])[0]
+    listed = {d["path"] for d in model_choices.drives(P, 0) if not d.get("internal") and not d.get("problem")}
+    if where not in listed:
+        h._json({"error_code": "drive"}, 400)
+        return
+    try:
+        # A drive that stopped answering blocks every write in the kernel:
+        # give up after 25 s and say so, instead of a page that waits forever.
+        h._json(model_choices._timed(lambda: model_choices.speed_check(where), 25))
+    except TimeoutError:
+        h._json({"error_code": "stuck"}, 409)
+    except (OSError, ValueError):
+        h._json({"error_code": "drive"}, 409)
+
+
+@post("/models/choices/remove")
+def post_model_choices_remove(h, path, qs, ctype):
+    data = h._read_form_body()
+    if data is None:
+        return
+    _, form = data
+    payload, code = model_center.remove(P, form.get("model", [""])[0])
+    h._json(payload, code)
+
+
+@post("/models/choices/hub")
+def post_model_center_hub(h, path, qs, ctype):
+    data = h._read_form_body()
+    if data is None:
+        return
+    _, form = data
+    payload, code = model_center.hub_action(P, form.get("model", [""])[0],
+                                          form.get("action", [""])[0])
+    h._json(payload, code)
+
+
+@post("/models/community")
+def post_model_community(h, path, qs, ctype):
+    """The community shelf: download (after the one acknowledgement) or pause one curated
+    entry. Weights only, pinned files; never an arbitrary repo (model_community.valid_entry)."""
+    data = h._read_form_body()
+    if data is None:
+        return
+    _, form = data
+    payload, code = model_center.community_action(P, form.get("model", [""])[0], form.get("action", [""])[0],
+                                                  form.get("ack", [""])[0] == "1")
+    h._json(payload, code)
+
