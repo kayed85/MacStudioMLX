@@ -3192,7 +3192,10 @@ function h3InsertDialogueLine() {
     || T('engines.speaker_name_placeholder', 'Speaker');
   const prefix = (before && !/\n$/.test(before)) ? '\n' : '';
   const speaker = `${who}: `;
-  const placeholder = T('engines.line_here', 'line here');
+  const _dlgLang = ((document.getElementById('h3DialogueLang') || {}).value || '');
+  const placeholder = _dlgLang.includes('Arabic')
+    ? 'اكتب جملة الحوار هنا'
+    : T('engines.line_here', 'line here');
   const line = `${prefix}${speaker}${placeholder}`;
   ta.value = before + line + after;
   const selStart = before.length + prefix.length + speaker.length;

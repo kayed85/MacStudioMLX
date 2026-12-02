@@ -346,6 +346,12 @@ def patch_index_html(version_dir: Path):
             1,
         )
         print(f"[+] Patched index.html default image engine to FLUX 3 Q4")
+    ar_anchor = '            <option value="Portuguese" data-i18n="h3DialogueLang.portuguese">Portuguese</option>\n'
+    ar_options = ('            <option value="Arabic">العربية (Arabic)</option>\n'
+                  '            <option value="Jordanian Arabic">اللهجة الأردنية العامية (Jordanian)</option>\n')
+    if ar_anchor in content and '<option value="Arabic"' not in content:
+        content = content.replace(ar_anchor, ar_anchor + ar_options, 1)
+        print(f"[+] Patched index.html Arabic & Jordanian dialogue options")
     path.write_text(content, encoding="utf-8")
     return True
 
@@ -375,8 +381,18 @@ def patch_engines_js(version_dir: Path):
 }
 '''
         content = snap_fn + content
-        path.write_text(content, encoding="utf-8")
         print(f"[+] Added snapCanvasForEngine to engines.js")
+
+    old_ph = "  const placeholder = T('engines.line_here', 'line here');"
+    new_ph = ("  const _dlgLang = ((document.getElementById('h3DialogueLang') || {}).value || '');\n"
+              "  const placeholder = _dlgLang.includes('Arabic')\n"
+              "    ? 'اكتب جملة الحوار هنا'\n"
+              "    : T('engines.line_here', 'line here');")
+    if old_ph in content and 'اكتب جملة الحوار هنا' not in content:
+        content = content.replace(old_ph, new_ph, 1)
+        print(f"[+] Patched engines.js Arabic dialogue placeholder")
+
+    path.write_text(content, encoding="utf-8")
     return True
 
 def patch_flux3_worker(version_dir: Path):
