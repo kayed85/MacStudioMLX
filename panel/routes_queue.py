@@ -28,6 +28,22 @@ def _output_roots() -> list:
 _TAKE_JOIN_LOCK = threading.Lock()
 
 
+def _refusal_reply(h, params, refusal) -> None:
+    # Hailuo H3 Remake (mode=remake) answers its Pro refusals as 402/503 so the page opens the
+    # Pro window or waits for Pro setup; every other refusal stays a 400 with its own code.
+    if (params or {}).get("mode") == "remake":
+        detail = P._remake_jobs.refusal_detail(params)
+        if detail and detail[1] == refusal:
+            code = detail[0]
+            if code == "pro_required":
+                h._json({"error": refusal, "code": code, "pro_required": True}, 402); return
+            if code == "pro_setup":
+                h._json({"error": refusal, "code": code, "pro_setup": True}, 503); return
+    _h3_ref = P.h3_job_settings_refusal(params)
+    _code = _h3_ref[0] if (_h3_ref and _h3_ref[1] == refusal) else "input_missing"
+    h._json({"error": refusal, "code": _code}, 400)
+
+
 # ---- /status: send only what changed (L144) --------------------------------
 # The Studio page asks for /status every 1.5 s and the answer carries the whole
 # job history, log, gallery and model lists (~350 KB on a busy Mac). A page that
@@ -275,6 +291,34 @@ def get_status(h, parsed) -> None:
     payload["hq_surface_missing"] = P.hq_surface_missing()
     payload["q8_path"] = str(P.pack_path("q8"))
     payload["base_available"] = not _base_missing
+    # Nothing of the video model on this Mac at all (a new install that chose
+    # something else, or a removal) is a choice, not a half-finished install:
+    # the header pill stays calm for it and keeps its warning for a partial one.
+    # Judged by the registered WEIGHT files, not "is the folder empty": Remove
+    # and a cut download leave config files, lock files and cache metadata
+    # behind, and those made a deliberate removal read "Base models incomplete".
+    # A model the person removed in Manage models is absent by their choice.
+    try:
+        def _weights_here(r):
+            d = P.Path(P.repo_dir(r))
+            for f in r.get("files") or []:
+                if not str(f).endswith(".safetensors"):
+                    continue
+                try:
+                    if (d / f).is_file() and (d / f).stat().st_size > 0:
+                        return True
+                except OSError:
+                    pass
+            return False
+        _removed = False
+        try:
+            _removed = bool(P._routes_models.model_choices.user_removed(P, "ltx"))
+        except Exception:                                          # noqa: BLE001
+            pass
+        payload["base_absent"] = bool(_base_missing) and (
+            _removed or not any(_weights_here(r) for r in P.video_set_repos()))
+    except Exception:                                              # noqa: BLE001
+        payload["base_absent"] = False
     # In the person's own folder name: `models/...` in the Mac app, where no
     # `mlx_models` folder exists (shown_model_path). Machine decisions read
     # base_available; this list is what gets shown.
@@ -383,7 +427,10 @@ def get_status(h, parsed) -> None:
                 **P.model_download_progress(_dl_repo),
             }
         else:
-            payload["download"] = {"active": False}
+            # The last download's failure stays readable after it stops: the
+            # Train tab watched only "is the file there yet" and showed nothing.
+            payload["download"] = {"active": False, "error": P.DOWNLOAD.get("error") or "",
+                                   "failed_key": P.DOWNLOAD.get("failed_key")}
     # Requested model packs and progress. Empty on a fresh first open.
     payload["deferred_downloads"] = P.deferred_status()
     # Mac app review #11: the process-wide GPU gate. `current` shows the queued
@@ -495,7 +542,11 @@ def post_queue_retry(h, path, qs, ctype) -> None:
             h._json({"error": "overrides must be JSON"}, 400); return
         if not isinstance(overrides, dict):
             h._json({"error": "overrides must be a JSON object"}, 400); return
-        allowed = {"quality", "frames", "pro_speedup_choice", "pro_fast_draft"}
+        # 29 Nov 2026: the H3 memory-refusal card's two buttons. `h3_tier` = Make it
+        # smaller (a cell the Studio itself found to fit, job["h3_smaller"]);
+        # `h3_mem_override` = Try anyway (h3_try_anyway).
+        allowed = {"quality", "frames", "pro_speedup_choice", "pro_fast_draft",
+                   "h3_tier", "h3_mem_override"}
         unknown = set(overrides) - allowed
         if unknown:
             h._json({"error": f"overrides may only set {sorted(allowed)}, "
@@ -512,6 +563,17 @@ def post_queue_retry(h, path, qs, ctype) -> None:
                 overrides["frames"] = int(overrides["frames"])
             except (TypeError, ValueError):
                 h._json({"error": "frames override must be an int"}, 400); return
+        if "h3_mem_override" in overrides and overrides["h3_mem_override"] not in ("on", "off"):
+            h._json({"error": "h3_mem_override must be on or off"}, 400); return
+        if "h3_tier" in overrides:
+            cell = P.H3_TIERS.get(str(overrides["h3_tier"] or ""))
+            if cell is None or (src_params.get("engine") or "") != "h3":
+                h._json({"error": f"unknown Hailuo H3 size {overrides['h3_tier']!r}"}, 400); return
+            # The cell decides the whole shape: drop the stored geometry so the
+            # render resolves width, height, length and steps from it.
+            for k in ("width", "height", "frames", "steps", "h3_chain_windows", "h3_window_frames"):
+                new_params.pop(k, None)
+            overrides = {**overrides, "h3_quality": cell["quality"], "h3_length": cell["length"]}
         new_params.update(overrides)
     # Defense-in-depth: re-queuing a historical job with character_id
     # + balanced quality (or a raw train_character LoRA + non-high
@@ -598,13 +660,18 @@ def post_queue_retry(h, path, qs, ctype) -> None:
     # only fail again - say so now instead of after its turn in the queue.
     refusal = P.job_input_refusal(new_job["params"])
     if refusal:
-        h._json({"error": refusal, "code": "input_missing"}, 400); return
+        _refusal_reply(h, new_job["params"], refusal); return
     # Fleet 2 Nov 2026: Retry on a failed training run re-queued the same run
     # the trainer had just refused for want of its weights. Say it here.
     if str(new_job["params"].get("mode") or "") == "train":
         _weights = P.train_weights_refusal()
         if _weights:
             h._json({"error": _weights, "code": "train_models"}, 409); return
+    # H71: refuse before queueing when the base video model is missing so the UI
+    # can offer a one-click download instead of failing after its turn.
+    _base = P.base_models_refusal(new_job.get("params") or {})
+    if _base:
+        h._json(_base, 400); return
     _lic = P.job_licence_refusal(new_job["params"])
     if _lic:
         h._json(_lic, 451); return
@@ -645,7 +712,7 @@ def post_queue_batch(h, path, qs, ctype) -> None:
     ids = []
     try:
         built = [P.make_job(form, override_prompt=pr) for pr in chunks]
-    except P.CharacterRequestError as exc:
+    except (P.CharacterRequestError, ValueError) as exc:
         h._json({"error": str(exc)}, 400); return
     # 4.19.2: the same up-front refusals /queue/add makes. A batch skipped
     # them, so a batch of image prompts whose picture had gone failed once per
@@ -653,11 +720,23 @@ def post_queue_batch(h, path, qs, ctype) -> None:
     for job in built:
         refusal = P.job_input_refusal(job.get("params") or {})
         if refusal:
-            h._json({"error": refusal, "code": "input_missing"}, 400); return
+            _refusal_reply(h, job.get("params") or {}, refusal); return
+    for job in built[:1]:            # the form is shared; one base-model check
+        _base = P.base_models_refusal(job.get("params") or {})
+        if _base:
+            h._json(_base, 400); return
     for job in built[:1]:            # the form is shared; one licence screen
         _lic = P.job_licence_refusal(job.get("params") or {})
         if _lic:
             h._json(_lic, 451); return
+    for job in built[:1]:            # the form is shared; one References check
+        _refs = P.h3_refs_refusal(job.get("params") or {})
+        if _refs:
+            h._json(_refs, 400); return
+    for job in built[:1]:            # the form is shared; one H3 small-pack picture check
+        _sp = P.h3_small_pictures_refusal(job.get("params") or {})
+        if _sp:
+            h._json(_sp, 400); return
     for job in built[:1]:            # the form is shared; one install offer
         refusal = P.a2v_stem_refusal(job["params"])
         if refusal:
@@ -840,10 +919,12 @@ def post_prompt_enhance(h, path, qs, ctype) -> None:
     # and then runs the result through the same stillness-cleanup + word-cap
     # every other a2v prompt gets before it reaches the engine.
     a2v_mode = (mode == "a2v")
+    design_layout_mode = (mode == "design_layout")
     if a2v_mode:
         mode = "i2v"
-    elif mode not in ("t2v", "i2v"):
+    elif mode not in ("t2v", "i2v", "design_layout"):
         mode = "t2v"
+    aspect = (form.get("aspect", [""])[0] or "").strip()
     if not user_prompt:
         h._json({"error": "no prompt provided"}, 400); return
     # 4.20: Gemma 3 is downloaded in the background after the first boot, so
@@ -915,6 +996,7 @@ def post_prompt_enhance(h, path, qs, ctype) -> None:
             "action": "enhance_prompt",
             "id": f"enh-{int(P.time.time()*1000)}",
             "params": {"prompt": user_prompt, "mode": mode, "seed": 10,
+                       "aspect": aspect,
                        "preserve_tokens": preserve_tokens, "translate": translate,
                        "lora_notes": lora_ctx},
         }, timeout=P.PROMPT_ENHANCE_TIMEOUT)
@@ -943,8 +1025,11 @@ def post_prompt_enhance(h, path, qs, ctype) -> None:
         h._json({"error": "Gemma returned empty result"}, 500); return
     # A LoRA whose trigger word the result never names would not fire — put
     # its first trigger back at the front (after the a2v law above, so the
-    # word cap there cannot cut it off again).
-    enhanced, triggers_added = P.ensure_lora_triggers(enhanced, lora_ctx)
+    # word cap there cannot cut it off again). Skip for JSON design layouts.
+    if design_layout_mode:
+        triggers_added = []
+    else:
+        enhanced, triggers_added = P.ensure_lora_triggers(enhanced, lora_ctx)
     if triggers_added:
         P.push(f"[enhance] added trigger word(s): {', '.join(triggers_added)}")
     P.push(f"[enhance] → {enhanced[:120]}… ({result.get('elapsed_sec','?')}s)")
@@ -992,14 +1077,14 @@ def post_run(h, path, qs, ctype) -> None:
     # it must be polite here too.
     try:
         job = P.make_job(form)
-    except P.CharacterRequestError as exc:
+    except (P.CharacterRequestError, ValueError) as exc:
         h._json({"error": str(exc)}, 400); return
     # 4.17.5: a job that can only fail for want of its input (Upscale or
     # Control with no clip, Image with no picture, an unknown mode) is refused
     # here, in the form's own words, instead of failing after its turn.
     refusal = P.job_input_refusal(job.get("params") or {})
     if refusal:
-        h._json({"error": refusal, "code": "input_missing"}, 400); return
+        _refusal_reply(h, job.get("params") or {}, refusal); return
     # App review 10 Nov, row 4: no base video model on this Mac = not queued,
     # for the API exactly as for the page's Generate button.
     _base = P.base_models_refusal(job.get("params") or {})
@@ -1011,6 +1096,16 @@ def post_run(h, path, qs, ctype) -> None:
     _lic = P.job_licence_refusal(job.get("params") or {})
     if _lic:
         h._json(_lic, 451); return
+    # H62: References needs its own model; refuse before enqueueing so the UI
+    # can offer the one-click download instead of failing after its turn.
+    _refs = P.h3_refs_refusal(job.get("params") or {})
+    if _refs:
+        h._json(_refs, 400); return
+    # Hailuo H3 small pack: a picture needs the 28.2 GB text encoder under the
+    # full-encoder policy; refused here with its size and a one-click download.
+    _sp = P.h3_small_pictures_refusal(job.get("params") or {})
+    if _sp:
+        h._json(_sp, 400); return
     # 4.17 Codex EST-10: a follow-up that can never queue is refused NOW,
     # not discovered in the log after a long Extend render.
     refusal = P.extend_face_fix_refusal(job["params"])
@@ -1020,7 +1115,8 @@ def post_run(h, path, qs, ctype) -> None:
     # Upscale ×2 above QHD exhausted 96 GB + swap: refused before it queues.
     _up = job["params"]
     if _up.get("mode") == "upscale":
-        plan = P.face_fix_preflight(str(_up.get("upscale_source_path") or _up.get("restore_video_path") or ""))
+        plan = P.face_fix_preflight(str(_up.get("upscale_source_path") or _up.get("restore_video_path") or ""),
+                                    remake_better=P._remake_on(_up.get("remake_better")), recipe=_up)
         if not plan["ok"]:
             h._json(plan, 400); return
     # "Listen to the voice only" on an install that cannot separate a voice:
@@ -1304,25 +1400,57 @@ def post_a2v_continue_song(h, path, qs, ctype) -> None:
     dest = P.UPLOADS / f"{int(P.time.time() * 1000)}_continue_anchor.png"
     if not P.extract_frame_png(src, hit["time_s"], dest):
         h._json({"error": "could not extract the anchor frame"}, 500); return
-    # Where the NEXT clip should start reading the song: the source clip's
-    # own offset into the file, plus how far into the CLIP the anchor sits
-    # (the anchor is picked from the last ~0.5s, not necessarily the very
-    # last frame, so this is a few frames short of "start + full duration").
+    # Where the NEXT clip should start reading the song: exactly where this
+    # clip's sound ENDS — its own offset into the file plus its real length.
+    # PZWH2VYA (1 Dec 2026): this used to be offset + the ANCHOR's time, and
+    # the anchor sits up to ~0.5 s before the end, so every continued clip
+    # sang the last few hundred ms of the previous one again and the joined
+    # film repeated a bit of the song at each seam. The anchor stays only the
+    # PICTURE the next clip opens on (a closed mouth); the song never rewinds.
     src_start = 0.0
+    meta = {}
     sidecar_path = P.Path(str(src) + ".json")
     if sidecar_path.exists():
         try:
-            meta = P.json.loads(sidecar_path.read_text())
+            meta = P.json.loads(sidecar_path.read_text()) or {}
             src_start = float((meta.get("params") or {}).get("audio_start_time") or 0.0)
         except Exception:                                       # noqa: BLE001
-            src_start = 0.0
+            meta, src_start = {}, 0.0
+    clip_end = _a2v_clip_length_s(src, meta)
+    next_start = src_start + (clip_end if clip_end is not None else hit["time_s"])
     h._json({
         "ok": True,
         "anchor_image": str(dest),
         "anchor_time_s": hit["time_s"],
         "anchor_openness": hit["openness"],
-        "audio_start_time": round(src_start + hit["time_s"], 3),
+        "clip_length_s": None if clip_end is None else round(clip_end, 3),
+        "audio_start_time": round(next_start, 3),
     })
+
+
+def _a2v_clip_length_s(src: str, meta: dict):
+    """PZWH2VYA: how many seconds of the song a finished a2v clip really
+    plays. An a2v file holds every one of its 8k+1 frames and its sound runs
+    frames / fps (121 frames at 24 fps = 5.042 s video, 5.041 s audio,
+    measured), so the length is the DELIVERED frame count over its rate —
+    probed from the file first (the lip-sync hold re-encode keeps the count),
+    then the sidecar's frames / frame_rate. None when neither is known."""
+    try:
+        frames = int(P._probe_video_frames(str(src)) or 0)
+        fps = float(P._probe_video_fps(str(src)) or 0.0)
+    except Exception:                                           # noqa: BLE001
+        frames, fps = 0, 0.0
+    if frames > 0 and fps > 0:
+        return frames / fps
+    try:
+        prm = (meta or {}).get("params") or {}
+        frames = int(prm.get("frames") or 0)
+        fps = float(prm.get("frame_rate") or meta.get("fps") or P.FPS)
+    except Exception:                                           # noqa: BLE001
+        return None
+    if frames > 0 and fps > 0:
+        return frames / fps
+    return None
 
 
 @get("/ltx/windows_plan")
@@ -1525,6 +1653,31 @@ def post_queue_newtake(h, path, qs, ctype) -> None:
         "started_at": None, "finished_at": None, "elapsed_sec": None,
         "params": new_params, "raw_path": None, "output_path": None, "error": None,
     }
+    # L40/H77 follow-up: New Take / Take Resume replayed sidecars whose
+    # reference picture was later moved or deleted, reaching run_job_inner and
+    # failing as "The reference image is no longer on disk". Refuse missing
+    # references up front and snapshot any still-present external file into UPLOADS.
+    _nt_p = new_job.get("params") or {}
+    _nt_mode = str(_nt_p.get("mode") or "t2v").strip().lower()
+    if _nt_mode == "image":
+        _nt_refusal = P.image_job_input_refusal(_nt_p)
+        if _nt_refusal:
+            h._json({"error": _nt_refusal, "code": "input_missing"}, 400); return
+    elif _nt_mode in P._IMAGE_CONDITIONED_MODES:
+        _nt_img = str(_nt_p.get("image") or "").strip()
+        if _nt_img and not P.Path(_nt_img).exists():
+            h._json({"error": (f"The reference image is no longer on disk: {_nt_img}. It was "
+                               "moved, renamed or deleted after it was picked. Pick it "
+                               "again, or choose another image."),
+                     "code": "input_missing"}, 400); return
+    try:
+        new_job["params"] = P._copy_reference_form(new_job["params"])
+    except ValueError as exc:
+        h._json({"error": str(exc)}, 400); return
+    # H71: refuse before queueing when the base video model is missing.
+    _base = P.base_models_refusal(new_job.get("params") or {})
+    if _base:
+        h._json(_base, 400); return
     # 4.19.8: a model whose licence asks for an "I accept" (model_licences.py).
     _lic = P.job_licence_refusal(new_job.get("params") or {})
     if _lic:
@@ -1659,6 +1812,31 @@ def post_take_resume(h, path, qs, ctype) -> None:
         "started_at": None, "finished_at": None, "elapsed_sec": None,
         "params": base_params, "raw_path": None, "output_path": None, "error": None,
     }
+    # L40/H77 follow-up: New Take / Take Resume replayed sidecars whose
+    # reference picture was later moved or deleted, reaching run_job_inner and
+    # failing as "The reference image is no longer on disk". Refuse missing
+    # references up front and snapshot any still-present external file into UPLOADS.
+    _nt_p = new_job.get("params") or {}
+    _nt_mode = str(_nt_p.get("mode") or "t2v").strip().lower()
+    if _nt_mode == "image":
+        _nt_refusal = P.image_job_input_refusal(_nt_p)
+        if _nt_refusal:
+            h._json({"error": _nt_refusal, "code": "input_missing"}, 400); return
+    elif _nt_mode in P._IMAGE_CONDITIONED_MODES:
+        _nt_img = str(_nt_p.get("image") or "").strip()
+        if _nt_img and not P.Path(_nt_img).exists():
+            h._json({"error": (f"The reference image is no longer on disk: {_nt_img}. It was "
+                               "moved, renamed or deleted after it was picked. Pick it "
+                               "again, or choose another image."),
+                     "code": "input_missing"}, 400); return
+    try:
+        new_job["params"] = P._copy_reference_form(new_job["params"])
+    except ValueError as exc:
+        h._json({"error": str(exc)}, 400); return
+    # H71: refuse before queueing when the base video model is missing.
+    _base = P.base_models_refusal(new_job.get("params") or {})
+    if _base:
+        h._json(_base, 400); return
     # 4.19.8: a model whose licence asks for an "I accept" (model_licences.py).
     _lic = P.job_licence_refusal(new_job.get("params") or {})
     if _lic:

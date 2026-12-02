@@ -258,13 +258,22 @@ def _tr_lines(raw, tr) -> list:
 
 
 def pick_lang(lang: str | None, have) -> str | None:
-    """The translation key to use for a UI language: exact, then the base tag (pt-BR -> pt, zh -> zh-Hans)."""
+    """The translation key to use for a UI language: exact, then script aware
+    for Chinese (zh-Hant for zh-TW/zh-HK, zh-Hans for zh-CN), then the base
+    tag (pt-BR -> pt)."""
     if not lang or not have:
         return None
     lang = str(lang)
     if lang in have:
         return lang
     base = lang.split("-")[0].lower()
+    if base == "zh":
+        lower = {str(k).lower(): k for k in have}
+        rest = [p.lower() for p in lang.replace("_", "-").split("-")[1:]]
+        want = "zh-hant" if ({"hant", "tw", "hk", "mo"} & set(rest)) else "zh-hans"
+        if want in lower:
+            return lower[want]
+        return None                       # never show the other script
     for k in have:
         if k.lower() == base or k.split("-")[0].lower() == base:
             return k
@@ -283,10 +292,38 @@ def localise(ent: dict, lang: str | None) -> dict:
     if not isinstance(tr, dict):
         return ent
     out = dict(ent)
-    if isinstance(tr.get("headline"), str) and tr["headline"].strip():
-        out["headline"] = tr["headline"]
+    for k in ("headline", "section"):
+        if isinstance(tr.get(k), str) and tr[k].strip():
+            out[k] = tr[k]
     for k in ("free", "pro"):
         out[k] = _tr_lines(ent.get(k), tr.get(k))
+    if isinstance(ent.get("hero"), dict) and isinstance(tr.get("hero"), dict):
+        hero = dict(ent["hero"])
+        for k in ("title", "caption"):
+            if isinstance(tr["hero"].get(k), str) and tr["hero"][k].strip():
+                hero[k] = tr["hero"][k]
+        out["hero"] = hero
+    if isinstance(ent.get("how"), list) and isinstance(tr.get("how"), dict):
+        hows = []
+        for h in ent["how"]:
+            if not isinstance(h, dict):
+                continue
+            ht = tr["how"].get(h.get("id"))
+            if not isinstance(ht, dict):
+                hows.append(h)
+                continue
+            h2 = dict(h)
+            if isinstance(ht.get("title"), str) and ht["title"].strip():
+                h2["title"] = ht["title"]
+            for side in ("free", "pro"):
+                if isinstance(h.get(side), dict) and isinstance(ht.get(side), dict):
+                    s2 = dict(h[side])
+                    for f in ("label", "caption"):
+                        if isinstance(ht[side].get(f), str) and ht[side][f].strip():
+                            s2[f] = ht[side][f]
+                    h2[side] = s2
+            hows.append(h2)
+        out["how"] = hows
     return out
 
 
@@ -446,12 +483,14 @@ def card(root: Path, state_dir: Path, version: str, pro_active: bool, force: boo
             earlier.append(ent)
     date = next((e.get("date") for _, e in newest if isinstance(e.get("date"), str)), None)
     headline = next((hl for hl in (_headline(e) for _, e in newest) if hl), None)
+    # A release may name its everyone-section ("section", e.g. "The Studio, redesigned"); otherwise New for everyone.
+    section = next((e["section"] for _, e in newest if isinstance(e.get("section"), str) and e["section"].strip()), None)
     return {
         "version": version, "pro_active": bool(pro_active),
         "show": bool(free or pro or nip) and (force or not seen_now),   # nip alone cannot be set without free/pro
         "title": "What's new in %s" % version,
         "free": free, "pro": pro,
-        "free_title": FREE_TITLE, "pro_title": PRO_TITLE,
+        "free_title": FREE_TITLE, "pro_title": PRO_TITLE, "section": section,
         "thanks": THANKS if pro_active else None,
         "pricing_url": PRICING_URL, "plans_url": PLANS_URL, "changelog_url": CHANGELOG_URL,
         "date": date, "headline": headline, "hero": hero, "how": hows,

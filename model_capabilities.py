@@ -180,14 +180,14 @@ VARIANTS: dict[str, dict] = {
         "engine": "h3", "label": "H3 Flex", "pick": {"speed": "flex"}, "rank": 2,
         "status": "preview",
         "modes": ["t2v", "i2v"],
-        "cells": {"exclude_flags": ["dense", "fast_hd"]},
+        "cells": {"exclude_flags": ["dense", "fast_hd", "pro_draft"]},
         "inputs": ["first_frame", "loras"],
         "options": ["upscale", "window_prompts"],
         "steps": 6,
         "fallback": "h3.best",
         "reasons": {
             "modes": "H3 Flex makes videos from text or an image. Switch to H3 for this.",
-            "cells": "H3 Flex runs on 5-second windows. Switch to H3 for this.",
+            "cells": "H3 Flex runs on 5-second windows, not on the Pro drafts. Switch to H3 for this.",
             "options": "H3 Flex runs its own steps. " + _H3_SAMPLER_TIP,
             "inputs": "H3 Flex takes text or a first frame. Switch to H3 for this.",
         },
@@ -259,6 +259,25 @@ VARIANTS: dict[str, dict] = {
         "reasons": {
             "modes": "Restyle changes the style of one picture you give it; it does not start from words alone.",
             "inputs": "Restyle takes exactly one picture: the one to restyle.",
+        },
+    },
+    "images.ming_design": {
+        # Ming-Image-0.2-Design (inclusionAI, R&D L92): 6B single-stream DiT + 16B MoE text encoder +
+        # Qwen2.5-ViT vision tower + Qwen-Image RGBA VAE (encoder + decoder), 12 steps, CFG 1.0, MIT licence.
+        # Text to image (Standard ~1 MP, High ~4 MP, native transparent RGBA) and single-picture editing
+        # (Standard ~1 MP), plus optional local Design layout prompt helper. Multi-reference stacking was
+        # tested and left off (superimposes Ref 2 over Ref 1); transparent cutouts from opaque photos await
+        # the separate Layer checkpoint. Free at normal speed per owner decision #1244 (27 Nov 2026).
+        "engine": "images", "label": "Ming-Image 0.2 Design", "pick": {},
+        "status": "preview",
+        "modes": ["t2i", "edit"],
+        "qualities": ["standard", "high"],
+        "inputs": ["reference_image"],
+        "outputs": ["image"],
+        "options": [],
+        "steps": 12,
+        "reasons": {
+            "inputs": "Ming-Image 0.2 Design takes one reference picture to edit.",
         },
     },
     "images.flux2": {

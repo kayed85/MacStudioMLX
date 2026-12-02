@@ -1082,7 +1082,11 @@ def post_external_open(h, path, qs, ctype) -> None:
         _host = (_pp.netloc or "").lower().split("@")[-1].split(":")[0]
         if _host.startswith("www."):
             _host = _host[4:]
-        if _pp.scheme != "https" or _host not in _ALLOWED_HOSTS:
+        # The Pro window's plan checkouts (pro_checkout.json) are the one whop.com link: exactly those URLs, so a
+        # plan button still opens its checkout when POST /pro/checkout cannot answer (Pinokio's window ignores
+        # window.open).
+        _checkout = url.split("?")[0] in set(P.pro_checkout_urls().values())
+        if _pp.scheme != "https" or (_host not in _ALLOWED_HOSTS and not _checkout):
             h._json({"error": f"refused (https + allowlisted host only): {url!r}"}, 400)
             return
         P.subprocess.run(["open", url], check=False, timeout=5)
@@ -1247,24 +1251,51 @@ def post_upload(h, path, qs, ctype) -> None:
         h._json({"error": f"upload failed: {exc}"}, 500)
 
 
-@get_when(lambda p: p.startswith("/assets/"))
-def get_asset(h, parsed) -> None:
-    # Serve files from <ROOT>/assets/ (creator avatar, future static).
-    # Path-bound to that directory only — no traversal.
+_ASSET_CTYPES = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml",
+    ".mp4": "video/mp4", ".json": "application/json",
+}
+
+
+def _resolve_asset(h, parsed):
+    """Resolve a /assets/ request path safely inside <ROOT>/assets/, or send 400/404 and return None."""
     rel = parsed.path[len("/assets/"):]
     assets_dir = (P.ROOT / "assets").resolve()
     try:
         path = (assets_dir / rel).resolve()
     except Exception:
-        h.send_error(400); return
+        h.send_error(400); return None
     if not path.is_relative_to(assets_dir) or not path.is_file():
-        h.send_error(404); return
+        h.send_error(404); return None
+    return path
+
+
+def head_asset(h, parsed) -> None:
+    """HEAD /assets/<rel>: headers only, so native macOS clients can probe media without 501."""
+    path = _resolve_asset(h, parsed)
+    if path is None:
+        return
     ext = path.suffix.lower()
-    ctype = {
-        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-        ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml",
-        ".mp4": "video/mp4", ".json": "application/json",
-    }.get(ext, "application/octet-stream")
+    ctype = _ASSET_CTYPES.get(ext, "application/octet-stream")
+    h.send_response(200)
+    h.send_header("Content-Type", ctype)
+    h.send_header("Content-Length", str(path.stat().st_size))
+    if ext == ".mp4":
+        h.send_header("Accept-Ranges", "bytes")
+    h.send_header("Cache-Control", "public, max-age=86400")
+    h.end_headers()
+
+
+@get_when(lambda p: p.startswith("/assets/"))
+def get_asset(h, parsed) -> None:
+    # Serve files from <ROOT>/assets/ (creator avatar, future static).
+    # Path-bound to that directory only — no traversal.
+    path = _resolve_asset(h, parsed)
+    if path is None:
+        return
+    ext = path.suffix.lower()
+    ctype = _ASSET_CTYPES.get(ext, "application/octet-stream")
     if ext == ".mp4":
         # WKWebView's <video> needs byte ranges (the Remote page's film).
         h._serve_video_with_range(path)
@@ -1300,6 +1331,9 @@ def get_webapp_file(h, parsed) -> None:
         ".html": "text/html; charset=utf-8",
         ".svg": "image/svg+xml",
         ".woff2": "font/woff2",
+        # The first-run chooser's samples (webapp/media/choose).
+        ".webp": "image/webp",
+        ".m4a": "audio/mp4",
         # The Docs pages (webapp/docs/*.md), rendered in the browser.
         ".md": "text/markdown; charset=utf-8",
     }.get(ext, "application/octet-stream")

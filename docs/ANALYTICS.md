@@ -214,7 +214,7 @@ on. Properties: the super properties above (without the Studio-only ones) plus:
 | `mac_engine` | the app starting the Studio | `step` is `studio`, `outcome` (`ok`, `failed`, `exited` when it quit by itself), `error_class`, `error_signature`, `exit_status`, `seconds_bucket` |
 | `mac_update` | Sparkle, the app's updater | `stage` `check` with `outcome` `found` or `failed` (with `error_domain` and `error_code`, numbers only, never the message; at most once per cause per six hours), or `stage` `installed` with `outcome` `ok`, `from_version`, `to_version` (noticed the next time the new app opens) |
 | `mac_crash` | the app did not quit cleanly last time | `outcome` is `crashed` |
-| `mac_pro` | (app 5.0.24) the app's own Pro window (top bar Pro chip, the Phosphene Pro menu item) | `action` (`open`, `get`, `restore`, `key`, `close`); on `open`, `where` (`topbar`, `menu`, `automation`); on `get`, `plan` (`monthly`, `yearly`, `founding`). `key` means a licence key was submitted; the key never leaves the Mac. Same closed words as the Studio's `pro_click`, below |
+| `mac_pro` | (app 5.0.24; widened to onboarding and support) the app's own Pro window (top bar Pro chip, the Phosphene Pro menu item) and every in-app Get Pro / See plans button | `action` (`open`, `get`, `restore`, `key`, `close`); `where` (`topbar`, `menu`, `automation` on `open`; `pro_view`, `onboarding`, `support_window` on `get`); on `get`, `plan` (`monthly`, `yearly`, `founding`). `key` means a licence key was submitted; the key never leaves the Mac. Same closed words as the Studio's `pro_click`, below |
 
 A copy of every `mac_*` event is written, as sent, to `mac-usage-log.jsonl` in the app's
 `state` folder (the key is not in it). Success steps are reported once per launch; nothing
@@ -312,8 +312,9 @@ including image and training jobs.
 | `watchdog_phase` | string | `"load"` | 4.17.5 — present only when macOS's GPU watchdog stopped this job (on `render_completed`, the run that was then re-run): which phase the GPU was in, from the helper's own step lines. **Closed vocabulary**: `encode` (Gemma prompt encoding), `load` (the transformer loading), `denoise`, `decode` |
 | `gpu_abort_retry` | bool | `true` | 4.19.6 — present only when a GPU abort that was not the watchdog (crash_line `gpu_internal` / `gpu_victim` / `gpu_other`) stopped prompt encoding and the job was re-run once in a fresh engine process after a pause. 5.0.23 — also set, together with `watchdog_retry`, when a GPU-watchdog kill in prompt encoding had no mitigation left to try (short steps and the shorter encode were already on) and got that same paused re-run. On `render_completed` it means the re-run saved the render |
 | `helper_warm` | bool | `false` | 4.19.6 — LTX renders that ran in the warm engine process: `true` when the (last) run started in a process that had already finished a render, `false` when it started fresh. Absent for engines that do not use it. Tells whether prompt-encoding GPU aborts follow a warm process |
-| `mem_pressure` | int | `1` | 4.19.16 — LTX renders: macOS's memory pressure level when the render started (`1` normal, `2` warning, `4` critical). Absent when unread. Tells memory pressure apart from the render itself in the 16 GB Metal-watchdog kills |
-| `mem_avail_gb` | int | `8` | 4.19.16 — LTX renders: the memory the kernel reported available when the render started, as the lower edge of `0, 2, 4, 6, 8, 12, 16, 24, 32, 64` GB. Absent when unread |
+| `mem_pressure` | int | `1` | 4.19.16 — LTX and (5.0.79+) Hailuo H3 renders: macOS's memory pressure level when the render started (`1` normal, `2` warning, `4` critical). Absent when unread. Tells memory pressure apart from the render itself in small-Mac kills and refusals |
+| `mem_avail_gb` | int | `8` | 4.19.16 — LTX and (5.0.79+) Hailuo H3 renders: the memory the kernel reported available when the render started, as the lower edge of `0, 2, 4, 6, 8, 12, 16, 24, 32, 64` GB. Absent when unread |
+| `mem_override` | bool | `true` | 29 Nov 2026 — Hailuo H3 only, present only when the person pressed **Try anyway** on a "not enough free memory" refusal, so the run started although the memory check said other apps held the memory. Whether these finish (`render_completed`) or fail (`render_failed`, e.g. `metal_oom`) is what decides whether the check itself can be loosened |
 | `source` | string | `"storyboard"` | v4.9.7 — which surface queued the job. **Closed vocabulary**: `form`, `batch`, `storyboard`, `characters`, `image_studio`, `retry`, `api`, `chain` (an Upscale ×2 queued automatically behind an H3 draft), `bench` (a Phosphene Bench step, see [`bench_result`](#bench_result)), `unknown`. Makes "how much of the rendering is Storyboard" a one-click breakdown |
 
 ### `render_failed`
@@ -377,7 +378,7 @@ The surfaces render events cannot see. One event per action, no free text.
 
 | prop | type | example | why |
 |---|---|---|---|
-| `feature` | string | `"storyboard_plan"` | **Closed vocabulary**: `storyboard_plan`, `storyboard_export`, `editor_open`, `editor_export`, `civitai_download`, `sample_character`, `train_start`, `enhance_prompt`, `train_refused`, `enhance_prompt` is sent by the server when an Enhance succeeds, with the mode (`t2v`, `i2v`, `a2v`) as `detail` (from 2026-10-19; before that nothing sent it, so earlier zeros mean unmeasured, not unused). `share` (the clip toolbar's Share: a caption with the Phosphene link copied and the file selected in Finder; only that the button was used is sent, never which clip). Unknown names are dropped locally, never sent. `train_start` fires only past `/train/start`'s RAM refusal (SYS-41) — a refused click counts as `train_refused` with `detail: "ram"` instead, or (4.19.17+) `detail: "models"` when the LTX-2.3 training weights are not downloaded |
+| `feature` | string | `"storyboard_plan"` | **Closed vocabulary**: `storyboard_plan`, `storyboard_export`, `editor_open`, `editor_export`, `civitai_download`, `sample_character`, `train_start`, `enhance_prompt`, `train_refused`, `first_clip` (18 Nov 2026: the first-run starter card's one-click first video; `detail` is `shown` once it has stayed on screen for two seconds, `pressed`, `dismissed` (its X), or `done`, sent by the server when the starter's render finishes; each at most once per install, and nothing is spent or sent with analytics off), `h3_write` (5.0.78: H3's Write it for me produced a prompt; `detail` is the clip length such as `5s`, never the prompt), `enhance_prompt` is sent by the server when an Enhance succeeds, with the mode (`t2v`, `i2v`, `a2v`) as `detail` (from 2026-10-19; before that nothing sent it, so earlier zeros mean unmeasured, not unused). `share` (the clip toolbar's Share: a caption with the Phosphene link copied and the file selected in Finder; only that the button was used is sent, never which clip). Unknown names are dropped locally, never sent. `train_start` fires only past `/train/start`'s RAM refusal (SYS-41) — a refused click counts as `train_refused` with `detail: "ram"` instead, or (4.19.17+) `detail: "models"` when the LTX-2.3 training weights are not downloaded |
 | `detail` | string | `"nle"` | Optional, lowercase `[a-z0-9_.-]` only, ≤32 chars — a sub-choice within the feature |
 | `version` | string | `"4.9.7"` | As on `app_boot` |
 
@@ -425,7 +426,7 @@ repaired is the most useful transition on this event. This is not a heartbeat an
 | `step` | string | `"engine_env"` | **Closed vocabulary**: `first_boot` (the panel came up), `engine_env` (its Python environment can run a render), `weights_check` (the base model is on disk), `first_queue` (a job reached the worker — someone pressed Render), `first_use` (someone clicked or typed on the panel page for the first time — reported by the page, the only step it may report; always `ok`) |
 | `outcome` | string | `"failed"` | **Closed vocabulary**: `started`, `ok`, `failed`, `skipped` |
 | `error_class` | string | `"venv_broken"` | Only on `failed`, and only from the same closed taxonomy `render_failed` uses |
-| `cause` | string | `"network"` | 4.17.5 — only on a failed `engine_env`: WHY, one word. **Closed vocabulary**: `network` (a package server could not be reached), `timeout` (downloads timed out), `disk` (disk full), `uv_error` (the package tool could not resolve or build), `python_missing` (the venv's Python does not run), `installing` (Pinokio's Install was still writing the venv when the panel looked - reported again when it finishes), `mismatch` (4.19.4 - the packages are all there but transformers refuses the version of one of its own dependencies, e.g. tokenizers 0.23.3 under transformers <5.13; read from the venv's files by the panel, Repair engine fixes it), `other`, `unknown` (no installer record: an install that stopped before the engine step, or one older than 4.17.5). Read from the installer's own record (`ltx-2-mlx/env/.phosphene_engine_result.json`, written by `scripts/pinokio/ltx_engine_env.sh` in these words via `install_cause.sh`) - never from its output text |
+| `cause` | string | `"network"` | 4.17.5 — on a failed `engine_env`, and from 5.0.101 on a failed `weights_check`: WHY, one word. On `weights_check` it is one of three: `disk` (the base model's folder is not there: the download never finished or the models folder points at a path that does not exist; here it does NOT mean a full disk), `other` (the folder is there but holds no model files: a partial download), `unknown` (the folder could not be read). On `engine_env`: **Closed vocabulary**: `network` (a package server could not be reached), `timeout` (downloads timed out), `disk` (disk full), `uv_error` (the package tool could not resolve or build), `python_missing` (the venv's Python does not run), `installing` (Pinokio's Install was still writing the venv when the panel looked - reported again when it finishes), `mismatch` (4.19.4 - the packages are all there but transformers refuses the version of one of its own dependencies, e.g. tokenizers 0.23.3 under transformers <5.13; read from the venv's files by the panel, Repair engine fixes it), `other`, `unknown` (no installer record: an install that stopped before the engine step, or one older than 4.17.5). Read from the installer's own record (`ltx-2-mlx/env/.phosphene_engine_result.json`, written by `scripts/pinokio/ltx_engine_env.sh` in these words via `install_cause.sh`) - never from its output text |
 | `version` | string | `"4.16.0"` | The build that reported it |
 | `ram_gb` | int | `16` | SYS-16: lets `first_queue` (this event) be sliced the same way `render_completed`'s `first_render` already is — the reviewer's finding was that activation is LOWEST on the machines that struggle most (36 GB 53%, 8 GB 57%, 16 GB 63%), and answering "first_queue vs first_render, per tier" needed this on both events, not a join against `app_boot` by install_id |
 
@@ -503,7 +504,7 @@ broken install no retry renders through. Those fire with `n_failed: 1` and
 | `queued` | int | `12` | Jobs left waiting |
 | `error_class` | string | `"model_missing"` | The same closed taxonomy as `render_failed` |
 
-The browser reports `update_prompt`, `broadcast_seen`, `pro_click` (its `where`, `action` and `plan` words only), the `feature_used` values `editor_open`, `editor_export`, `enhance_prompt` and `share`, and the single `install_step` value `first_use` through **one** route, `POST /analytics/ui`, which allowlists every (event, value) pair and answers 400 to anything else. Everything else is emitted server-side.
+The browser reports `update_prompt`, `broadcast_seen`, `pro_click` (its `where`, `action`, `plan` and `bar` words only), `support_click` (its `where` and `bar` words only), the `feature_used` values `editor_open`, `editor_export`, `enhance_prompt` and `share`, and the single `install_step` value `first_use` through **one** route, `POST /analytics/ui`, which allowlists every (event, value) pair and answers 400 to anything else. Everything else is emitted server-side.
 
 ### `render_refused`
 
@@ -512,7 +513,7 @@ Once per job the panel **declined on purpose**. Same fields as
 
 | Field | Type | Example | Notes |
 |---|---|---|---|
-| `refusal` | string | `"ingredients_generation"` | **A closed vocabulary** — `ingredients_generation`, `hardware_tier`, `h3_ram` (5.0.20+ also the H3 runner's own "This Mac cannot make this clip:" admission sentence, exit 76), `h3_mode`, `h3_lora_slots`, `stale_engine` (v4.9+: a 2.5 render refused because the vendored engine predates the Gemma 4 tower — remedy is a second Update click). `image_ram` (v4.9.3+: the Image Studio memory guard — the engine holds more weights than this Mac can hold, or too little is free right now). `pack_missing` (v4.9.3+: High / Keyframes / Extend chosen on a Mac that has not downloaded the Q8 add-on — remedy is Settings → Models). `vocal_separator` (4.17.x+: Lip-sync with "Listen to the voice only" on an install whose vocal separation is missing — remedy is the form's own Install button). `licence_required` (4.19.8+: a model whose licence asks for an "I accept" - Hailuo H3, Ideogram 4, YuE2, FLUX.1 Krea [dev], Bria FIBO - before it was accepted on this Mac; remedy is the licence screen, once). `speech_ram`, `speech_installing`, `speech_consent` (Audio → Speech: a Mac under the 16 GB floor, a line queued while Speech installs, a cloned voice without the voice-owner confirmation). `pack_incomplete` (4.19.16+: an LTX render on a pack that is not completely on disk and is not downloading, named file by file; remedy is Repair. Before 4.19.16 these were `render_failed`; a pack that is still downloading now waits instead). `memory_low` (4.19.16+: a Mac with 24 GB or less whose prompt encoding macOS stopped in the last 30 minutes, still short of memory after a 90 s wait; remedy is quitting other apps. 5.0.20+: also Hailuo H3 on the low-memory plan when the runner says other apps hold the memory it needs, still so after a 5-minute wait, and the runner's own exit-77 sentence; before that these were `render_failed`, "This Mac can make this clip, but other apps are using the memory right now"). `train_models` (4.19.17+: a training run whose LTX-2.3 weights - the base pack or the full-precision dev transformer - are not on this Mac; refused at Start, at Retry and before the trainer spawns, with the Train tab's Download all. Before 4.19.17 these were `render_failed` with `train_error: missing_file`, one Mac 22 times in an hour). `lora_mismatch` (4.19.17+: an Image render with a FLUX.2 LoRA made for another FLUX.2 size - a [klein] 9B or [dev] adapter on the [klein] 4B that Auto and Klein-Edit run - stopped before the engine starts; remedy is un-picking it. Before 4.19.17 these were `render_failed` with mflux's `[matmul] Last dimension of first input`). `image_refs` (4.19.17+: an Image render with more reference images than its engine takes - 3, FLUX 3 10 - reaching the worker; /queue/add refuses it first. Before 4.19.17 these were `render_failed`, "This engine supports at most 3 reference images."). `image_disk` (4.19.17+: an Image engine whose first download does not fit on the disk that holds the image models - the model's real download size, less what an interrupted download left, plus 2 GB; remedy is freeing space. Before 4.19.17 these were `render_failed`, "pre-flight: only N GB free on the HF cache volume", against a flat 10 GB). `input_unreadable` (5.0.14+ / 4.19.19+: a Control or Colorize source clip that is on disk but cannot be read as a video - incomplete, damaged, no video track - refused before any model loads and at /queue/add, with the reason. Before that these were `render_failed` with a bare `ffprobe failed:` from the engine). Which guard said no. No free text, no fingerprint: the message is our own copy, so there is nothing to scrub and nothing unknown to count |
+| `refusal` | string | `"ingredients_generation"` | **A closed vocabulary** — `ingredients_generation`, `hardware_tier`, `h3_ram` (5.0.20+ also the H3 runner's own "This Mac cannot make this clip:" admission sentence, exit 76), `h3_mode`, `h3_lora_slots`, `stale_engine` (v4.9+: a 2.5 render refused because the vendored engine predates the Gemma 4 tower — remedy is a second Update click). `image_ram` (v4.9.3+: the Image Studio memory guard — the engine holds more weights than this Mac can hold, or too little is free right now). `pack_missing` (v4.9.3+: High / Keyframes / Extend chosen on a Mac that has not downloaded the Q8 add-on — remedy is Settings → Models). `vocal_separator` (4.17.x+: Lip-sync with "Listen to the voice only" on an install whose vocal separation is missing — remedy is the form's own Install button). `licence_required` (4.19.8+: a model whose licence asks for an "I accept" - Hailuo H3, Ideogram 4, YuE2, FLUX.1 Krea [dev], Bria FIBO - before it was accepted on this Mac; remedy is the licence screen, once). `speech_ram`, `speech_installing`, `speech_consent` (Audio → Speech: a Mac under the 16 GB floor, a line queued while Speech installs, a cloned voice without the voice-owner confirmation). `pack_incomplete` (4.19.16+: an LTX render on a pack that is not completely on disk and is not downloading, named file by file; remedy is Repair. Before 4.19.16 these were `render_failed`; a pack that is still downloading now waits instead). `memory_low` (4.19.16+: a Mac with 24 GB or less whose prompt encoding macOS stopped in the last 30 minutes, still short of memory after a 90 s wait; remedy is quitting other apps. 5.0.20+: also Hailuo H3 on the low-memory plan when the runner says other apps hold the memory it needs, still so after a 5-minute wait, and the runner's own exit-77 sentence; before that these were `render_failed`, "This Mac can make this clip, but other apps are using the memory right now"). `train_models` (4.19.17+: a training run whose LTX-2.3 weights - the base pack or the full-precision dev transformer - are not on this Mac; refused at Start, at Retry and before the trainer spawns, with the Train tab's Download all. Before 4.19.17 these were `render_failed` with `train_error: missing_file`, one Mac 22 times in an hour). `lora_mismatch` (4.19.17+: an Image render with a FLUX.2 LoRA made for another FLUX.2 size - a [klein] 9B or [dev] adapter on the [klein] 4B that Auto and Klein-Edit run - stopped before the engine starts; remedy is un-picking it. Before 4.19.17 these were `render_failed` with mflux's `[matmul] Last dimension of first input`). `image_refs` (4.19.17+: an Image render with more reference images than its engine takes - 3, FLUX 3 10 - reaching the worker; /queue/add refuses it first. Before 4.19.17 these were `render_failed`, "This engine supports at most 3 reference images."). `image_disk` (4.19.17+: an Image engine whose first download does not fit on the disk that holds the image models - the model's real download size, less what an interrupted download left, plus 2 GB; remedy is freeing space. Before 4.19.17 these were `render_failed`, "pre-flight: only N GB free on the HF cache volume", against a flat 10 GB). `input_unreadable` (5.0.14+ / 4.19.19+: a Control or Colorize source clip that is on disk but cannot be read as a video - incomplete, damaged, no video track - refused before any model loads and at /queue/add, with the reason. Before that these were `render_failed` with a bare `ffprobe failed:` from the engine). `h3_text_encoder` (Hailuo H3 small pack: a clip with a picture - first frame, a reference, Extend, Add sound or a chained 10/15 s clip - while the pack's picture policy is full-encoder and the 28.2 GB H3 text encoder is not on this Mac; refused at /queue/add and before the runner starts, with a one-click download). Which guard said no. No free text, no fingerprint: the message is our own copy, so there is nothing to scrub and nothing unknown to count |
 
 #### The rule — a refusal is not a failure
 
@@ -632,6 +633,50 @@ starts, then deletes the file. With analytics off nothing is sent.
 
 No address, no file name, no path, nothing about you.
 
+### `download_step` (29 Nov 2026)
+
+`model_download` only says how a download ended. People who quit while a model was still
+downloading sent nothing, so the wait before a first video could not be seen. `download_step`
+sends each download's beats: it started, it passed 25 / 50 / 75 %, and how it ended.
+
+Lanes: every model pack the Studio downloads (Settings -> Models, the first-run chooser, the
+background downloads after install, a repair), Hailuo H3 (the in-app download), the music
+engine, Speech and the quick picture model (FLUX.2). The Mac app's own first-setup download is
+reported by the app (`mac_setup`), not here. MiniMax-H3-Image is not covered yet.
+
+| Field | Type | Example |
+|---|---|---|
+| `pack` | string | `"ltx25_q4"`: a key from required_files.json, `"h3"`, `"music"`, `"voice"`, `"flux2"` or `"flux3"` (5.0.98: FLUX.3 [klein] from the first download page), else `"other"` |
+| `step` | string | `started`, `p25`, `p50`, `p75`, `finished`, `failed` or `gave_up` |
+| `size` | string | what the whole download weighs: `<1`, `1-5`, `5-20`, `20-50`, `50+` GB, or `unknown` |
+| `resumed` | bool | it carried on from files already on disk; a resumed download does not send again the milestones it had already passed |
+| `repair` | bool | present only on a repair (only the missing or damaged files) |
+| `minutes` | string | on `p25`..`p75`, `finished`, `failed` and `gave_up`: time since it started, `<1`, `1-5`, `5-15`, `15-30`, `30-60`, `60-120`, `120+` |
+| `reached` | int | on `failed` and `gave_up`: the last milestone passed, `0`, `25`, `50` or `75` |
+| `how` | string | on `gave_up` only: `cancel` (Stop or Pause was pressed, sent at once) or `quit` (Phosphene closed, crashed or the Mac restarted mid-download; sent on the next start) |
+
+The downloads in progress are listed in `state/download_inflight.json` (pack word, start time,
+milestone) so a quit can be reported on the next start; the file is removed when nothing is
+downloading. A download handed over to another fetcher (the Mac app writing the same pack)
+sends no end beat. With analytics off nothing is sent, and the file holds nothing else.
+
+### `model_choices_shown` (29 Nov 2026)
+
+Sent when the first-run model chooser opens (not Model Center), once per install for each
+different way it offered Hailuo H3, never per tick. It answers "was H3 offered" next to
+`model_choices` ("was it chosen").
+
+| Field | Type | Example |
+|---|---|---|
+| `choice_schema` | int | `1` |
+| `h3_offered` | bool | the H3 card could be ticked now (fits this Mac's memory and disk, and is not installed) |
+| `h3_fit` | string | `ok`, `tight`, `too_big`, or `absent` |
+| `h3_why` | string | when tight or too big: `memory` or `disk`; else empty |
+| `h3_recommended` | bool | the chooser pre-ticked H3 |
+| `h3_installed` | bool | H3 is already usable |
+
+`model_choices` (below) also carries `h3_offered` and `h3_recommended` from 29 Nov 2026.
+
 ### `star_prompt`
 
 Fired when someone answers the one-time GitHub star ask — at most once per
@@ -640,7 +685,7 @@ ignored or dismissed.
 
 | Field | Type | Example |
 |---|---|---|
-| `via` | string | `"link"` — one of `link` (opened the repo) or `already` (said they had already starred) from the update banner and the header star; or, from the one-time card after the third finished render (2 Nov 2026; the fifth until 12 Nov 2026), `card_shown`, `card_star` (opened GitHub), `card_star_inapp` (starred in place with one click, through the Mac's own signed-in GitHub CLI; 4 Nov 2026), `card_waitlist` (the quiet Pro waitlist link, 5.0 line only) `card_not_now` (the close button or Escape) or `card_review` (opened Phosphene Remote's write-a-review page in the App Store from the review line; 12 Nov 2026). A card retired unseen because GitHub says that account already starred sends nothing |
+| `via` | string | `"link"` — one of `link` (opened the repo) or `already` (said they had already starred) from the update banner and the header star; or, from the one-time card after the third finished render (2 Nov 2026; the fifth until 12 Nov 2026), `card_shown`, `card_star` (opened GitHub), `card_star_inapp` (starred in place with one click, through the Mac's own signed-in GitHub CLI; 4 Nov 2026), `card_waitlist` (the quiet Pro link under the star button, 5.0 line only; since 30 Nov 2026 it reads "Support Phosphene with Pro" and opens the Pro window, door `star_card`) `card_not_now` (the close button or Escape) or `card_review` (opened Phosphene Remote's write-a-review page in the App Store from the review line; 12 Nov 2026). A card retired unseen because GitHub says that account already starred sends nothing |
 | `variant` | string | `"github"` — card values only (12 Nov 2026): `github` (the star card) or `remote` (the one review line shown instead on a Mac that has paired Phosphene Remote, known only from whether `state/remote/devices.json` lists a confirmed phone). Fixed when the card is shown. No device name, id or count |
 
 The banner's two values are coerced in their handler: anything else becomes
@@ -976,13 +1021,68 @@ inside the Pro window. Closed fields only:
 
 | prop | type | values | why |
 |---|---|---|---|
-| `where` | string | `topbar`, `remote_hint`, `remote_panel`, `pro_modal`, `star_card`, `speedup_line`, `feature_gate`, `settings`, `whats_new`, `whats_new_speed`, `your_pro` | The surface. On `action: open` it is the door the window was opened from: `topbar` (the header Pro button), `remote_hint` (Remote Control's "Open Pro settings"), `your_pro` (Your Pro's "Your licence" button), `feature_gate` (a locked Pro feature, e.g. AI fill or a Pro engine answering 402). Inside the window it is `pro_modal`. `whats_new_speed` (What's new's "How it was measured" link) and `your_pro` were added in 5.0.24; before that the page sent `whats_new_speed` and the server dropped it |
-| `action` | string | `open`, `get`, `restore`, `key`, `close` | `open`: the Pro window opened (once per opening). `get`: a Get Pro / See Pro / plan link was pressed. 5.0.24, Pro window only: `restore` (the Restore Pro link), `key` (a licence key was submitted; the key itself never leaves the Mac, and nothing says whether it worked), `close` (the window closed by its X, Close, Escape or a click outside) |
-| `plan` | string | `monthly`, `yearly`, `founding` | 5.0.24. Only on `action: get`: on `where: pro_modal` from the window's plan buttons (the footer Get Pro link carries none), and (18 Nov 2026) on `where: whats_new` from What's new's two offer links (`monthly`, `founding`) |
+| `where` | string | `topbar`, `remote_hint`, `remote_panel`, `pro_modal`, `star_card`, `speedup_line`, `fast_draft_line`, `vertical_hint`, `feature_gate`, `settings`, `whats_new`, `whats_new_speed`, `how_take`, `your_pro`, `china_renew`, `models_tag`, `models_row` | The surface. On `action: open` it is the door the window was opened from: `topbar` (the header Pro button), `remote_hint` (Remote Control's "Open Pro settings"), `your_pro` (Your Pro's "Your licence" button), `feature_gate` (a locked Pro feature, e.g. AI fill or a Pro engine answering 402), `models_tag` (30 Nov 2026: a Pro add-on's "Pro" tag on the Models page; the window opens at that feature), `models_row` (the same row's "See what Pro adds", where it used to say Pro is not switched on). Inside the window it is `pro_modal`. Every `/pricing/` entrance reports `action: get`: `remote_panel`, `star_card`, `fast_draft_line` (finished-clip Fast draft line), `vertical_hint` (Make it vertical), `whats_new`, `whats_new_speed`, `how_take`, `your_pro` and `china_renew` |
+| `action` | string | `open`, `get`, `restore`, `key`, `close`, `expand`, `licence`, `activated` | `open`: the Pro window opened (once per opening). `get`: a Get Pro / See Pro / plan link was pressed. 5.0.24, Pro window only: `restore` (the Restore Pro link), `key` (a licence key was submitted; the key itself never leaves the Mac, and nothing says whether it worked), `close` (the window closed by its X, Close, Escape or a click outside). Short window (29 Nov 2026), `where: pro_modal`: `expand` (See everything Pro does was pressed; the long part opened), `licence` (the top bar's "I have a licence" link), `activated` (a submitted key turned Pro on; carries `from`) |
+| `from` | string | `row`, `topbar`, `entry`, `paste` | 29 Nov 2026. Only on `action: activated`: how the key reached the field. `row` typed into the licence row under the plans, `topbar` after the "I have a licence" link, `entry` the window opened straight on the licence row (a licence door or a stopped key), `paste` a key pasted anywhere in the window. Together with `open` (its `where` is the door, `settings` = Settings → Pro) and `expand` these answer "does anyone read the long part" |
+| `plan` | string | `monthly`, `yearly`, `founding`, `founding_cny`, `year_cny_wechat` | 5.0.24. Only on `action: get`: on `where: pro_modal` from the window's plan buttons (the footer See all plans link carries none), and (18 Nov 2026) on `where: whats_new` from What's new's two offer links (`monthly`, `founding`). `founding_cny` and `year_cny_wechat` (28 Nov 2026): the yuan plans the window sells when the Studio is in Chinese. Since 28 Nov 2026 a plan button's press is counted by the Studio's `POST /pro/checkout`, which opens that plan's Whop checkout directly |
+| `where` (Studio top bar) | string | `topbar`, `topbar_member` | Selected One line layout (Panel #1218): the Studio Pro control keeps `topbar` (its door id is `topbar` too, staging/pro-attribution/NAMES.md); in the Mac app it opens the app's own Pro window, which also counts `mac_pro` with `where: studio_topbar`. `topbar_member` is the same control pressed by someone who has Pro (opens Your Pro) |
+| `bar` | string | `v1` | With `topbar` / `topbar_member`: the selected One line layout |
+
+**The Pro window's checkout note (28 Nov 2026).** A plan button in the Pro window opens the Whop checkout
+directly. Before it opens, the Studio sends the website's own checkout note to `https://phosphene.video/api/v1/whop/funnel`
+(`stage: checkout_started`, the plan, a fresh random journey id, `mint: true`), exactly as the pricing page's buy
+buttons do, so a sale can be joined to the button that led to it. Its `attribution` holds only `utm_source=app`,
+`utm_medium` (`mac-app` / `pinokio`), `utm_campaign=get-pro`, `utm_content=pro-modal`, `placement=pro_modal.<plan>`
+and, once resolved, `install_source` / `install_via`. With analytics off the note still asks for the checkout but
+carries `attribution: {}` and the link opens without utm tags. No install id, licence, address or name. Off with the
+version check (`PHOSPHENE_DISABLE_VERSION_CHECK=1`): no note, the plain plan link opens.
+
+**What the Pro window reads (28 Nov 2026).** `GET /pro/window` reads two public files from phosphene.video,
+`/data/pro-speed.json` (Free and Pro times per Mac class) and `/stats.json` (the render total), at most every 12 hours,
+plus the star count the star card already reads. Plain GETs that send nothing about the Mac; off with the version check.
 
 Nothing else; the usual super properties (edition, chip family, RAM) ride along. Same opt-out
 as every event. Every plan button opens the same page with the same tags as before
 (`utm_campaign=get-pro`, `utm_content=pro-modal`), so the site funnel reads them as one door.
+
+### `version_rollback`
+
+(Owner, 28 Nov 2026: "somebody was in mid-work, and they cannot go back to the previous version".)
+Settings > Updates > **Earlier versions** (`version_rollback.py`). One event when someone switches the
+Studio to another release from the last 10 days, and one when they press **Update to latest** while
+rolled back. It tells us which release hurts people: many switches away from 5.0.x means 5.0.x broke
+something. Closed fields and version labels only:
+
+| prop | type | values | why |
+|---|---|---|---|
+| `from_version` | string | `"5.0.90"` | The release they left (a version label, at most 16 characters) |
+| `to_version` | string | `"5.0.89"` | The release they chose; on `direction: latest`, the newest release they go back to |
+| `direction` | string | `back`, `forward`, `latest` | `back`/`forward`: a chosen release older/newer than the running one; `latest`: Update to latest pressed while rolled back |
+| `install` | string | `pinokio`, `mac-app` | Where the switch happens (the Studio moves its own checkout, or hands the tag to the app) |
+| `outcome` | string | `ok`, `handed_to_app`, `pressed`, `not_found`, `not_released`, `already_there`, `update_running`, `git_failed` | `ok`: the Pinokio checkout moved; `handed_to_app`: the Mac app got the tag (the app reports the rest); `pressed`: Update to latest; the others are the closed reasons a switch did not happen |
+
+No path, no git output, no commit id, no file name. Same opt-out as every event.
+
+The Mac app (5.0.91+ app build with the rollback) sends the same event name from its own side once the
+switch really happens or is refused: `install: mac-app`, `direction` `back` or `latest`, versions only.
+
+### `support_click`
+
+The Support control of the Studio top bar was pressed.
+In the Mac app it opens the app's Support window; in Pinokio (from 29 Nov 2026) the Studio's own
+Contact support form (the page without that form falls back to phosphene.video/contact/ with
+`utm_campaign=support` and `utm_content=topbar-support-v1`).
+
+Support diagnostics are **not analytics**: they are the fixed facts a support message carries
+(`support_diagnostics.py`, on by default behind the form's "Include diagnostics" box, shown in
+full by "See what's sent"). They leave the Mac only with a message the person sends, they are not
+gated by the analytics switch, and the analytics switch is not gated by them. They do carry the
+same random install ID, so Support can look the Mac up in the fleet.
+
+| prop | type | values | why |
+|---|---|---|---|
+| `where` | string | `topbar_support` | The Support control in the bar |
+| `bar` | string | `v1` | The selected One line layout |
 
 ### `pro_hint`
 
@@ -1007,3 +1107,90 @@ Image stall failure signatures place the same filtered last-line detail first.
 Training `train_error` additionally allows permission, network, timeout,
 invalid_data, shape_mismatch, metal_error, io_error, type_error, assertion,
 and process_exit. Training continues to send only closed category/stage words.
+
+Re-voice uses the existing render events with `mode=revoice`. Phrase detection
+(`revoice_detect`) is preparation and emits no render event. Phrase text in
+local alignment errors, including one-word lines, is redacted before any error
+signature leaves the Studio. No transcripts or voice selections are sent.
+
+
+## New-Mac guarded H3 trial: M5/M6 and M4 Max (candidate, 26 November 2026)
+
+`render_completed`, `render_failed` and the existing refusal path carry three
+bounded arrays. They obey the existing analytics switch and owner/test exclusions.
+No prompt, file, seed, identity or additional hardware detail is collected.
+
+| Property | Meaning |
+| --- | --- |
+| `m5_accel` | Sorted, unique speed-up IDs whose compiled call returned a graph for this job. Empty on other chips, unsupported requests, offline controls, and unused items. A later asynchronous GPU failure retains these IDs. It means the accelerated path was dispatched, not that the GPU completed successfully. |
+| `m5_accel_attempted` | IDs entered before compilation/dispatch, including a synchronous refusal or fatal process failure. Use this cohort for failure-rate denominators. |
+| `m5_accel_fallback` | IDs whose synchronous compile/dispatch raised and resumed the original operation. They remain disabled for the rest of that process. |
+
+The entire closed vocabulary is `h3_m5_a1`, `h3_m5_b1` (M5/M6) and `h3_m4_c1` (M4 Max).
+The signed private H3 video adapter emits fixed receipts; the Studio consumes them before
+user-facing logs and sanitizes them again in `_analytics_clean_props`. Request
+parameters cannot label a render. These lists accumulate across windows/retries
+in one job: an item that ran earlier is not erased by a later remote disable.
+
+Eligibility: the current chip-family parser, followed by an exact per-item family
+allowlist (`h3_m5_a1`/`h3_m5_b1`: M5/M6; `h3_m4_c1`: M4 Max with 36 GB or more, on
+the resident path only), macOS 26.2+, and a valid Pro pass. Jobs the private Pro
+engine (Faster H3) admits keep that route; the trial wraps only jobs that would
+otherwise run on the Free engine. The adapter wraps the current Free H3 video runner only
+when its complete source fingerprint matches the current public H3 pin (`26010372`, SHA-256 `37da4227...`). Text and
+picture to video keep their existing arguments, weights, low-memory planning,
+sampler and output settings, including on 16–24 GB Macs. Other chips, engines,
+H3 image workers and unknown engine revisions keep their existing route. Each item requires a fresh true flag from
+`GET https://phosphene.video/api/v1/render-controls`; missing/malformed/stale/offline
+policy is off. Checks occur at most 60 seconds apart at operation boundaries;
+already submitted GPU work is not interrupted.
+
+Before/after comparisons use the 14 days immediately before the actual release,
+matched by chip, RAM, engine, mode, tier, resolution, frames, sampler, edition,
+steps, existing acceleration and helper warm state. Time remains the existing
+`wall_sec_bucket` plus `wall_sec_fine` on M5/M6 and M4 Max H3 renders. Compare outcomes in the
+attempted-item cohort, including failed and fallback jobs. Co-enabled items do
+not establish independent causation. A 1.3x whole-render claim requires measured
+matched evidence; this candidate has none yet.
+
+### New Mac trial timing (candidate)
+
+Only H3 renders on M5/M6 families and M4 Max add `m5_trial_schema: 1` and, when known,
+`wall_sec_fine` rounded to the nearest five seconds (minimum 5, maximum 86400).
+This includes the disabled arm, completed and failed renders. Invalid or missing
+wall clocks are omitted; M1–M3, M4 and M4 Pro, and other engines are unchanged. Ordinary analytics
+consent and sanitization still apply. No prompt, file, licence or identity fields
+are added. Compare the same app version, OS and workload after collecting a
+switched-off baseline on this build. Old timing buckets cannot prove a small gain.
+
+### Model choices (16 Nov 2026, candidate)
+
+`model_choices` is emitted by `POST /models/choices` after validation and
+licence acceptance, when the choice is saved. It uses the existing analytics
+consent switch and normal install/distribution context. No event on opening,
+failed validation, unknown card IDs, insufficient space or rejected licences.
+
+Closed event-specific vocabulary:
+
+| Property | Values |
+| --- | --- |
+| `choice_schema` | integer `1` |
+| `choice_action` | `continue`, `skip` |
+| `choice_ltx` | boolean |
+| `choice_flux2` | boolean |
+| `choice_flux3` | boolean (5.0.98: FLUX.3 [klein] on the first download page) |
+| `choice_h3` | boolean |
+| `choice_pictures` | boolean |
+| `choice_music` | boolean |
+| `choice_voice` | boolean |
+| `h3_offered` | boolean (29 Nov 2026: the H3 card could be ticked) |
+| `h3_recommended` | boolean (29 Nov 2026: the chooser pre-ticked H3) |
+
+These are checked cards, not successful downloads. Picture dependencies do not
+turn `choice_h3` on unless that card was also checked. Skip records all false.
+Repeated explicit submissions are separate choice events; use the latest per
+install for a selection funnel. Existing download/completion events still
+measure success. Paths, disk names, free-space values, prompts and arbitrary
+client properties are never accepted into this event.
+
+Hailuo H3 Remake (mode `remake`) refusals before rendering use the closed `h3_remake` reason, and its renders carry `h3_sampler` `remake_high`, `remake_exact` or `remake_fast`. Source media and consent stay out of analytics.

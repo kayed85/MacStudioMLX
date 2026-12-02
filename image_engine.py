@@ -88,6 +88,7 @@ import distribution as _dist   # Pinokio vs the Mac app wording
 #      in the finally — so a normal exit doesn't leave a stale entry.
 _ACTIVE_PROC_LOCK = threading.Lock()
 _ACTIVE_PROCS: set = set()  # set[subprocess.Popen]
+_STOPPED_PIDS: set[int] = set()
 
 
 def _clean_subprocess_env() -> dict:
@@ -452,12 +453,30 @@ def _unregister_active_proc(proc) -> None:
         _ACTIVE_PROCS.discard(proc)
 
 
-def kill_active_image_procs() -> int:
-    """Terminate every in-flight image subprocess.
+def _consume_stopped_pid(pid: int | None) -> bool:
+    if pid is None:
+        return False
+    with _ACTIVE_PROC_LOCK:
+        if pid in _STOPPED_PIDS:
+            _STOPPED_PIDS.discard(pid)
+            return True
+    return False
+
+
+def snapshot_active_image_procs() -> list:
+    """Return a snapshot of currently registered image subprocesses."""
+    with _ACTIVE_PROC_LOCK:
+        return list(_ACTIVE_PROCS)
+
+
+def kill_active_image_procs(procs: list | None = None) -> int:
+    """Terminate in-flight image subprocesses.
 
     Returns the number of processes signaled. Called from the panel's
     `stop_current_job` so /stop covers both video (HELPER) and image
-    (these) generation paths uniformly.
+    (these) generation paths uniformly. When `procs` is supplied (snapshotted
+    under LOCK alongside cancel_requested), only those processes are signaled
+    so a successor job cannot be hit by a stale /stop (H70).
 
     Sends SIGTERM to each proc's whole process group (which is why the
     Popens use `start_new_session=True`). Caller is responsible for
@@ -465,10 +484,19 @@ def kill_active_image_procs() -> int:
     """
     import os
     import signal
-    with _ACTIVE_PROC_LOCK:
-        procs = list(_ACTIVE_PROCS)
+    if procs is None:
+        with _ACTIVE_PROC_LOCK:
+            procs = list(_ACTIVE_PROCS)
+    else:
+        procs = list(procs)
     killed = 0
     for p in procs:
+        pid = getattr(p, "pid", None)
+        if pid is not None and p.poll() is None:
+            with _ACTIVE_PROC_LOCK:
+                if len(_STOPPED_PIDS) > 64:
+                    _STOPPED_PIDS.clear()
+                _STOPPED_PIDS.add(pid)
         try:
             pgid = os.getpgid(p.pid)
             os.killpg(pgid, signal.SIGTERM)
@@ -612,8 +640,8 @@ class ImageEngineConfig:
     ph3image_warm_batch: bool = False  # experimental until real-weight speed/parity validation
 
     # MiniMax-H3-Image, run by the H3 engine's scripts/generate_h3_image.py as a subprocess
-    # (staged only, no warm worker). The panel fills the paths; `h3image_mp` is the quality
-    # tier in megapixels: Draft 4 / Standard 8 / High 16.
+    # (staged). The panel fills the paths; `h3image_mp` is the quality tier in megapixels:
+    # Draft 4 / Standard 8 / High 16.
     h3image_python_path: str = ""
     h3image_script_path: str = ""
     h3image_root: str = ""           # folder made by fetch_h3_image.py (dit/, vae/, pdd_*)
@@ -627,6 +655,22 @@ class ImageEngineConfig:
     h3image_budget_gb: float = 0.0
     # What the runner chose, from its "memory setting: <name>" line (analytics mem_mode).
     h3image_memory_setting: str = ""
+    # Several pictures of one job are ONE engine process: the Studio's own scripts/h3_image_batch.py
+    # (the engine's staged flow with each model loaded once per job, same peak as one picture) run in
+    # the H3 pack's interpreter against the installed engine checkout. Empty = one process per picture.
+    h3image_batch_script: str = ""
+    h3image_engine_root: str = ""
+    # A resident worker that keeps weights loaded between pictures. The panel fills these only when the
+    # signed Pro pack answers with a worker: its launcher, what it keeps (an opaque word the pack chose
+    # for this Mac, passed through) and the free memory a FRESH worker needs for its first picture.
+    h3image_warm_service: bool = False
+    h3image_warm_script: str = ""
+    h3image_retain: str = ""
+    h3image_warm_cold_gb: float = 0.0
+    # Hailuo H3 small pack: the launcher and its options (ending in "--") that go between the H3
+    # interpreter and every MiniMax-H3-Image runner above, so the small pack's text encoder reads
+    # the prompt instead of the 28.2 GB one. Empty = the runners as they always ran.
+    h3image_small_prefix: tuple = ()
 
     # Restyle a picture on Hailuo H3 (R&D L55): the Studio's own scripts/h3_restyle.py in the H3 pack's
     # interpreter against the installed engine checkout. One content picture in, the same scene back in
@@ -643,6 +687,23 @@ class ImageEngineConfig:
     h3restyle_scale: float = 1.3      # adapter strength, measured 1.0-1.3
     h3restyle_steps: int = 16         # sigma points (15 forwards)
     h3restyle_mp: float = 1.0         # output megapixels at the content's shape
+
+    # Ming-Image-0.2-Design (inclusionAI, MIT, R&D L92): pure-MLX runner in Phosphene's own
+    # scripts/ming_image/ package. Standard (~1 MP) or High (~4 MP), 12 steps, native RGBA PNG.
+    ming_python_path: str = ""
+    ming_root_dir: str = ""           # Studio root (PYTHONPATH for -m scripts.ming_image.run)
+    ming_model_dir: str = ""          # folder holding the 18 pinned MLX weight files
+    ming_tier: str = "standard"       # "standard" (~1 MP) | "high" (~4 MP)
+    ming_steps: int = 12
+    ming_low_memory: str = "auto"     # "auto" | "off" | "llm" | "full"
+    ming_memory_gb: float = 0.0
+    ming_wired_gb: float = 0.0
+    ming_transparent: bool = False
+    ming_max_refs: int = 1
+    ming_memory_setting: str = ""
+    ming_pro_profile: bool = False     # private runner, admitted by the shared Pro gate
+    ming_pro_script_path: str = ""
+    ming_pro_keep_llm: bool = False
 
     def to_public_dict(self) -> dict:
         d = asdict(self)
@@ -715,9 +776,8 @@ def generate(*, prompt: str, n: int, output_dir: Path,
     Returns a list of `{png_path, seed, engine, width, height, ...}`
     dicts in submission order.
     """
-    if config.kind != "ph3image":
-        import ph3_image_service
-        ph3_image_service.evict()
+    import ph3_image_service
+    ph3_image_service.evict(keep=config.kind)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     width, height = ASPECT_DIMS.get(aspect, ASPECT_DIMS["16:9"])
@@ -766,6 +826,8 @@ def generate(*, prompt: str, n: int, output_dir: Path,
         return _generate_h3image(prompt, n, aspect, output_dir, base_seed, config, refs=refs, on_log=on_log)
     if config.kind == "h3restyle":
         return _generate_h3restyle(prompt, n, output_dir, base_seed, config, refs=refs, on_log=on_log)
+    if config.kind == "ming":
+        return _generate_ming(prompt, n, aspect, output_dir, base_seed, config, refs=refs, on_log=on_log)
     raise ValueError(f"unknown image engine kind: {config.kind!r}")
 
 
@@ -819,6 +881,11 @@ def health_check(config: ImageEngineConfig) -> tuple[bool, str]:
         if missing:
             return False, "Restyle on Hailuo H3 is not installed: " + "; ".join(missing)
         return True, f"Restyle on Hailuo H3 ready ({config.h3restyle_mp:g} MP, {max(1, config.h3restyle_steps - 1)} steps)"
+    if config.kind == "ming":
+        missing = ming_missing(config)
+        if missing:
+            return False, "Ming-Image 0.2 Design is not installed: " + "; ".join(missing)
+        return True, f"Ming-Image 0.2 Design ready ({config.ming_tier}, {config.ming_steps} steps)"
     return False, f"unknown engine kind: {config.kind!r}"
 
 
@@ -1919,6 +1986,8 @@ def _generate_mflux(prompt: str, n: int, width: int, height: int,
     last_lines: collections.deque[str] = collections.deque(maxlen=64)
     stderr_tail = ""
     timed_out = False
+    cancelled = False
+    stopped_by_panel = False
     image_diagnostics.attempt(diagnostic, "spawn", cmd)
     _spawned_at = time.time()
     proc = subprocess.Popen(
@@ -2095,8 +2164,9 @@ def _generate_mflux(prompt: str, n: int, width: int, height: int,
             cancelled = bool(_CANCEL_CHECK and _CANCEL_CHECK())
         except Exception:
             cancelled = False
+        stopped_by_panel = _consume_stopped_pid(getattr(proc, "pid", None))
         image_diagnostics.attempt(diagnostic, "finish",
-            "cancelled" if cancelled else "timeout" if timed_out else
+            "cancelled" if (cancelled or stopped_by_panel) else "timeout" if timed_out else
             "completed" if getattr(proc, "returncode", None) == 0 else "failed",
             getattr(proc, "returncode", None))
         _unregister_active_proc(proc)
@@ -2116,10 +2186,23 @@ def _generate_mflux(prompt: str, n: int, width: int, height: int,
     # word of why. The tail still follows in full for the user and the Logs.
     cause = _subprocess_cause_line(last_lines)
     cause_note = f"; last line: {cause[:220]}" if cause else ""
-    # SIGTERM/SIGKILL → user hit /stop. Surface as a typed cancellation
-    # so the queue worker marks the job 'cancelled' rather than 'failed'.
+    # SIGTERM/SIGKILL: only classify as /stop when this job was cancelled or
+    # signaled by kill_active_image_procs() (or outside the panel where
+    # _CANCEL_CHECK is unset). Otherwise an external SIGTERM or macOS memory
+    # kill (SIGKILL) must not be mislabeled "cancelled by /stop" (H70).
     if rc in (-15, 143, -9, 137):
-        raise ImageJobCancelled(f"{bin_name} cancelled by /stop (rc={rc})")
+        if cancelled or stopped_by_panel or _CANCEL_CHECK is None:
+            raise ImageJobCancelled(f"{bin_name} cancelled by /stop (rc={rc})")
+        if rc in (-9, 137):
+            raise RuntimeError(
+                f"{bin_name} was stopped by macOS memory pressure or an external "
+                f"SIGKILL (rc={rc}){cause_note}. Close other apps or pick a "
+                f"smaller picture engine and press Retry."
+            )
+        raise RuntimeError(
+            f"{bin_name} was stopped from outside Phosphene (SIGTERM, rc={rc})"
+            f"{cause_note}. Nothing is wrong with your settings — press Retry."
+        )
     if rc != 0:
         # Detect MLX/Metal `abort()` from the GPU completion thread (issue #2:
         # @Akossimon's three crashes in 2 minutes were all this exact
@@ -2755,6 +2838,20 @@ def ph3image_pro_active():
         return False
 
 
+_ming_pro_status = lambda: {"active": False}
+# Starts the sealed Ming-Image Pro worker (pro_ming, compiled, from the Pro pack) with the Ming Python:
+# argv = [python, "-c", _MING_PRO_BOOT, <folder holding pro_ming>, <worker options...>].
+_MING_PRO_BOOT = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import pro_ming; "
+                  "raise SystemExit(pro_ming.main(sys.argv[1:]))")
+
+
+def ming_pro_active():
+    try:
+        return bool(_ming_pro_status().get("active"))
+    except Exception:
+        return False
+
+
 def _generate_ph3image(prompt: str, n: int, aspect: str, output_dir: Path, base_seed: int | None,
                        config: ImageEngineConfig, refs: list[str] | None = None,
                        on_log: "callable | None" = None) -> list[dict]:
@@ -2953,13 +3050,89 @@ def _h3image_aspect(aspect: str) -> str:
     return H3IMAGE_RATIOS.get(aspect, "16:9")
 
 
+H3IMAGE_ENGINE_TOO_OLD_RC = 4   # scripts/h3_image_batch.py: the engine checkout lacks what it stages
+
+
+def h3image_batch_supported(config: ImageEngineConfig) -> bool:
+    """The Studio's one-process-per-job runner is here and knows the engine checkout."""
+    return bool(config.h3image_batch_script) and Path(config.h3image_batch_script).is_file() \
+        and bool(config.h3image_engine_root)
+
+
+def h3image_warm_ready(config: ImageEngineConfig) -> bool:
+    """The resident worker was offered for this Mac and its launcher is really here."""
+    return bool(config.h3image_warm_service and config.h3image_warm_script
+                and Path(config.h3image_warm_script).is_file() and h3image_batch_supported(config)
+                and config.h3image_retain and config.h3image_warm_cold_gb > 0)
+
+
+def h3image_resident_headroom_gb(config: ImageEngineConfig) -> float:
+    """Weights already resident: working space for one picture's forwards and decode, by canvas."""
+    return max(8.0, min(16.0, 6.0 + float(config.h3image_mp or 8.0) * 0.5))
+
+
+def h3image_cmd(config: ImageEngineConfig, script: str, *args) -> list:
+    """[H3 interpreter, (small pack launcher...), script, args...]: the one way a MiniMax-H3-Image
+    runner is started (per picture, batch, or the resident worker)."""
+    return [config.h3image_python_path, *config.h3image_small_prefix, script, *args]
+
+
+def _run_h3image_cli(cmd: list, on_log, allow_rc=(), config=None) -> int:
+    """One engine process, its log streamed, killed at the deadline; raises on any failure except
+    an exit code in ``allow_rc``, which is returned."""
+    import os
+    import subprocess
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            errors="replace", env=_clean_subprocess_env(), start_new_session=True)
+    _register_active_proc(proc)
+    deadline = float(os.environ.get("PHOSPHENE_H3IMAGE_TIMEOUT_S", "3600"))
+    timed_out = {"v": False}
+
+    def _kill():
+        timed_out["v"] = True
+        # The image CLI creates no children; stop only the process we started.
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+    wd = threading.Timer(deadline, _kill)
+    wd.daemon = True
+    wd.start()
+    try:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                line = line.rstrip()
+                if config is not None and line.startswith("memory setting: "):
+                    config.h3image_memory_setting = line[len("memory setting: "):].strip()[:40]
+                if line and on_log:
+                    on_log(f"[h3-image] {line}")
+        rc = proc.wait()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        wd.cancel()
+        _unregister_active_proc(proc)
+        if proc.stdout is not None:
+            proc.stdout.close()
+    if timed_out["v"]:
+        raise RuntimeError(f"MiniMax-H3-Image exceeded its {deadline:.0f}s deadline and was stopped")
+    if rc in (-15, 143, -9, 137):
+        raise ImageJobCancelled(f"MiniMax-H3-Image cancelled by /stop (rc={rc})")
+    if rc != 0 and rc not in allow_rc:
+        raise RuntimeError(f"MiniMax-H3-Image failed with rc={rc}")
+    return rc
+
+
 def _generate_h3image(prompt: str, n: int, aspect: str, output_dir: Path, base_seed: int | None,
                       config: ImageEngineConfig, refs: list[str] | None = None,
                       on_log: "callable | None" = None) -> list[dict]:
     import json as _json
     import os
     import random
-    import subprocess
 
     missing = h3image_missing(config)
     if missing:
@@ -2971,78 +3144,133 @@ def _generate_h3image(prompt: str, n: int, aspect: str, output_dir: Path, base_s
     if refs and on_log:
         on_log(f"[h3-image] editing with {len(refs)} reference picture{'s' if len(refs) != 1 else ''}"
                + (", in the shape of Picture 1" if match else f", output {ratio}"))
-    results: list[dict] = []
     ts = int(time.time() * 1000)
+    jobs = []
     for i in range(n):
         seed = (base_seed + i) if base_seed is not None else random.randint(0, 2**31 - 1)
-        png = output_dir / f"cand_{i:02d}_h3image_{ts}.png"
-        metrics = output_dir / f"cand_{i:02d}_h3image_{ts}.json"
-        cmd = [config.h3image_python_path, config.h3image_script_path, prompt, "-o", str(png),
-               "--root", config.h3image_root, "--text-dir", config.h3image_text_dir,
-               "--text-config", config.h3image_text_config,
-               "--aspect", ratio, "--mp", f"{mp:g}", "--seed", str(seed), "--metrics", str(metrics)]
+        jobs.append({"i": i, "seed": seed, "png": output_dir / f"cand_{i:02d}_h3image_{ts}.png",
+                     "metrics": output_dir / f"cand_{i:02d}_h3image_{ts}.json"})
+    shape = "Picture 1 shape" if match else ratio
+    results: list[dict] = []
+
+    def _row(job, info):
+        return {"png_path": str(job["png"]), "seed": job["seed"], "engine": "h3-image",
+                "references": len(refs), "refs_ignored": False,
+                "width": int(info.get("width") or 0), "height": int(info.get("height") or 0),
+                "seconds": float(info.get("request_seconds") or info.get("total_seconds") or 0.0)}
+
+    # The batch runner loads whole stages and does not implement the engine's
+    # streamed memory policy. Preserve that policy via the engine's own CLI.
+    batch = h3image_batch_supported(config) and not config.h3image_memory
+    if h3image_warm_ready(config):
+        import hostinfo
+        import ph3_image_service
+
+        command = h3image_cmd(config, config.h3image_warm_script,
+                              "--engine-root", config.h3image_engine_root,
+                              "--root", config.h3image_root, "--text-dir", config.h3image_text_dir,
+                              "--text-config", config.h3image_text_config, "--retain", config.h3image_retain)
+
+        def memory_preflight(reusing):
+            # Chosen under the worker's lock, so an idle eviction cannot turn a warm check into an
+            # unchecked cold load.
+            need = h3image_resident_headroom_gb(config) if reusing else float(config.h3image_warm_cold_gb)
+            if hostinfo.available_bytes() < need * 1024**3:
+                raise ph3_image_service.ResidencyUnavailable("Not enough free memory to keep MiniMax-H3-Image loaded")
+
+        for index, job in enumerate(jobs):
+            if on_log:
+                on_log(f"[h3-image] image {job['i'] + 1}/{n}: {shape} at {mp:g} MP, seed {job['seed']} (models kept loaded)")
+            request = {"prompt": prompt, "output": str(job["png"]), "metrics": str(job["metrics"]),
+                       "seed": job["seed"], "aspect": ratio, "mp": mp,
+                       "references": [str(r) for r in refs], "match_reference": match}
+            try:
+                info = ph3_image_service.H3I_WORKER.request(
+                    command, request, _clean_subprocess_env(),
+                    timeout=float(os.environ.get("PHOSPHENE_H3IMAGE_TIMEOUT_S", "3600")),
+                    on_log=(lambda line: on_log(f"[h3-image] {line}")) if on_log else None,
+                    register=_register_active_proc, unregister=_unregister_active_proc,
+                    preflight=memory_preflight)
+            except ph3_image_service.ResidencyUnavailable:
+                # request() has already closed the worker. The staged path has the smaller budget.
+                if on_log:
+                    on_log("[h3-image] not enough free memory to keep the model loaded; rendering staged")
+                jobs = jobs[index:]
+                break
+            results.append(_row(job, info))
+        else:
+            return results
+        ph3_image_service.evict()
+
+    if batch and len(jobs) > 1:
+        # One engine process for every picture (the Studio's own runner against the installed engine):
+        # the prompt is read once, the DiT and the decoder load once, and the peak stays that of one
+        # picture. An engine checkout the runner cannot stage falls back to one process per picture.
+        stem = output_dir / f"batch_h3image_{ts}.png"
+        metrics = output_dir / f"batch_h3image_{ts}.json"
+        seeds = [j["seed"] for j in jobs]
+        if on_log:
+            on_log(f"[h3-image] {len(jobs)} images in one run: {shape} at {mp:g} MP, seeds {', '.join(map(str, seeds))}")
+        cmd = h3image_cmd(config, config.h3image_batch_script, prompt, "-o", str(stem),
+                          "--engine-root", config.h3image_engine_root,
+                          "--root", config.h3image_root, "--text-dir", config.h3image_text_dir,
+                          "--text-config", config.h3image_text_config,
+                          "--aspect", ratio, "--mp", f"{mp:g}", "--seeds", ",".join(map(str, seeds)),
+                          "--metrics", str(metrics))
         for ref in refs:
             cmd += ["--reference", str(ref)]
         if match:
             cmd.append("--match-reference")
-        if config.h3image_memory:
-            cmd += ["--memory", config.h3image_memory]
-            if config.h3image_budget_gb > 0:
-                cmd += ["--budget-gb", f"{config.h3image_budget_gb:.1f}"]
-        if on_log:
-            on_log(f"[h3-image] image {i + 1}/{n}: {'Picture 1 shape' if match else ratio} at {mp:g} MP, seed {seed}")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                errors="replace", env=_clean_subprocess_env(), start_new_session=True)
-        _register_active_proc(proc)
-        deadline = float(os.environ.get("PHOSPHENE_H3IMAGE_TIMEOUT_S", "3600"))
-        timed_out = {"v": False}
-
-        def _kill():
-            timed_out["v"] = True
-            # The image CLI creates no children; stop only the process we started.
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-
-        wd = threading.Timer(deadline, _kill)
-        wd.daemon = True
-        wd.start()
-        try:
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    line = line.rstrip()
-                    if line.startswith("memory setting: "):
-                        config.h3image_memory_setting = line[len("memory setting: "):].strip()[:40]
-                    if line and on_log:
-                        on_log(f"[h3-image] {line}")
-            rc = proc.wait()
-        except BaseException:
-            proc.kill()
-            proc.wait()
-            raise
-        finally:
-            wd.cancel()
-            _unregister_active_proc(proc)
-            if proc.stdout is not None:
-                proc.stdout.close()
-        if timed_out["v"]:
-            raise RuntimeError(f"MiniMax-H3-Image exceeded its {deadline:.0f}s deadline and was stopped")
-        if rc in (-15, 143, -9, 137):
-            raise ImageJobCancelled(f"MiniMax-H3-Image cancelled by /stop (rc={rc})")
-        if rc != 0:
-            raise RuntimeError(f"MiniMax-H3-Image failed with rc={rc}")
-        if not png.exists():
-            raise RuntimeError(f"MiniMax-H3-Image finished but no PNG at {png}")
+        rc = _run_h3image_cli(cmd, on_log, allow_rc=(H3IMAGE_ENGINE_TOO_OLD_RC,))
+        batch = rc == 0
+        if not batch and on_log:
+            on_log("[h3-image] the installed engine cannot draw several pictures in one process; one process per picture")
+    if batch and len(jobs) > 1:
         info: dict = {}
         try:
             info = _json.loads(metrics.read_text())
         except Exception:
             pass
-        results.append({"png_path": str(png), "seed": seed, "engine": "h3-image",
-                        "references": len(refs), "refs_ignored": False,
-                        "width": int(info.get("width") or 0), "height": int(info.get("height") or 0),
-                        "seconds": float(info.get("request_seconds") or info.get("total_seconds") or 0.0)})
+        pics = {int(p.get("seed")): p for p in info.get("pictures") or [] if p.get("seed") is not None}
+        prev = 0.0
+        for job in jobs:
+            made = stem.with_name(f"{stem.stem}_s{job['seed']}.png")
+            if not made.exists():
+                raise RuntimeError(f"MiniMax-H3-Image finished but no PNG for seed {job['seed']}")
+            made.replace(job["png"])
+            pic = pics.get(job["seed"], {})
+            at = float(pic.get("saved_at_seconds") or 0.0)
+            row = _row(job, info)
+            row["seconds"] = max(0.0, at - prev) if at else row["seconds"] / len(jobs)
+            prev = at or prev
+            results.append(row)
+        return results
+
+    for job in jobs:
+        cmd = h3image_cmd(config, config.h3image_script_path, prompt, "-o", str(job["png"]),
+                          "--root", config.h3image_root, "--text-dir", config.h3image_text_dir,
+                          "--text-config", config.h3image_text_config,
+                          "--aspect", ratio, "--mp", f"{mp:g}", "--seed", str(job["seed"]),
+                          "--metrics", str(job["metrics"]))
+        for ref in refs:
+            cmd += ["--reference", str(ref)]
+        if match:
+            cmd.append("--match-reference")
+        if on_log:
+            on_log(f"[h3-image] image {job['i'] + 1}/{n}: {shape} at {mp:g} MP, seed {job['seed']}")
+        if config.h3image_memory:
+            cmd += ["--memory", config.h3image_memory]
+            if config.h3image_budget_gb > 0:
+                cmd += ["--budget-gb", f"{config.h3image_budget_gb:.1f}"]
+        _run_h3image_cli(cmd, on_log, config=config)
+        if not job["png"].exists():
+            raise RuntimeError(f"MiniMax-H3-Image finished but no PNG at {job['png']}")
+        info = {}
+        try:
+            info = _json.loads(job["metrics"].read_text())
+        except Exception:
+            pass
+        results.append(_row(job, info))
     return results
 
 
@@ -3171,4 +3399,246 @@ def _generate_h3restyle(prompt: str, n: int, output_dir: Path, base_seed: int | 
                         "references": 1, "refs_ignored": False,
                         "width": int(info.get("width") or 0), "height": int(info.get("height") or 0),
                         "seconds": float(info.get("request_seconds") or info.get("total_seconds") or 0.0)})
+    return results
+
+
+# ---- Ming-Image-0.2-Design (inclusionAI, MIT, R&D L92) --------------------------------------------
+def ming_missing(config: ImageEngineConfig) -> list[str]:
+    """What is not on disk yet for Ming-Image 0.2 Design ([] = ready)."""
+    out: list[str] = []
+    py = config.ming_python_path
+    if not py or not Path(py).exists():
+        out.append("the MLX runtime is not installed")
+    root = Path(config.ming_root_dir) if config.ming_root_dir else Path(__file__).resolve().parent
+    if not (root / "scripts" / "ming_image" / "run.py").is_file():
+        out.append("this Studio build has no Ming-Image runner")
+    model_dir = Path(config.ming_model_dir) if config.ming_model_dir else None
+    if model_dir is None or not (model_dir / "config.json").is_file() or not (model_dir / "index.json").is_file():
+        out.append("the Ming-Image 0.2 Design model is not downloaded")
+    else:
+        try:
+            from scripts.ming_image import fetch as _ming_fetch
+            bad = _ming_fetch.verify_directory(model_dir, check_sha=False)
+            if bad:
+                out.append(f"the Ming-Image 0.2 Design download is incomplete ({len(bad)} file(s) missing)")
+        except Exception:
+            pass
+    return out
+
+
+def _generate_ming(prompt: str, n: int, aspect: str, output_dir: Path, base_seed: int | None,
+                   config: ImageEngineConfig, refs: list[str] | None = None,
+                   on_log: "callable | None" = None) -> list[dict]:
+    import json as _json
+    import os
+    import random
+    import subprocess
+
+    missing = ming_missing(config)
+    if missing:
+        raise FileNotFoundError("Ming-Image 0.2 Design is not ready: " + "; ".join(missing))
+    refs = [str(r) for r in (refs or []) if r]
+    # Enforce the model's supported reference cap (updated after Wave 2 testing).
+    max_refs = max(0, int(getattr(config, "ming_max_refs", 1)))
+    used_refs = refs[:max_refs] if max_refs > 0 else []
+    refs_ignored = len(refs) > len(used_refs)
+    if refs_ignored and on_log:
+        if max_refs == 0:
+            on_log("[ming-image] reference pictures ignored.")
+        else:
+            on_log(f"[ming-image] using the first {max_refs} reference picture(s); extra slots ignored.")
+    tier = str(config.ming_tier or "standard").lower()
+    if tier not in ("standard", "high"):
+        tier = "standard"
+    if used_refs:
+        # Upstream image-edit runs on the 1024 bucket (Standard).
+        tier = "standard"
+    root = Path(config.ming_root_dir) if config.ming_root_dir else Path(__file__).resolve().parent
+    env = _clean_subprocess_env()
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{root}:{prev_pp}" if prev_pp else str(root)
+
+    if config.ming_pro_profile and not ming_pro_active():
+        import ming_image_service
+        ming_image_service.evict()
+        raise RuntimeError("Pro is no longer active. Turn off Faster to render at normal speed.")
+
+    results: list[dict] = []
+    ts = int(time.time() * 1000)
+
+    # Sealed Pro speed-up path: text-to-image at Standard (1 MP) and High (4 MP); Edit stays on Free.
+    pro_script = Path(config.ming_pro_script_path) if config.ming_pro_script_path else None
+    if (config.ming_pro_profile and tier in ("standard", "high") and not used_refs
+            and pro_script is not None and pro_script.is_file()):
+        import hostinfo
+        import ming_image_service
+        # High (4 MP) does not keep the 16 GiB text model loaded: its last stage needs ~11 GiB more,
+        # and both together are over the memory cap. Switching size restarts the worker once.
+        keep_llm = (bool(config.ming_pro_keep_llm) and tier == "standard"
+                    and hostinfo.total_ram_bytes() >= 48 * 1024**3)
+        pro_cmd = [
+            config.ming_python_path, "-c", _MING_PRO_BOOT, str(pro_script.parent),
+            "--model", str(config.ming_model_dir),
+        ]
+        if keep_llm:
+            pro_cmd += ["--hold", "2"]
+        if config.ming_memory_gb > 0:
+            pro_cmd += ["--memory-gb", f"{float(config.ming_memory_gb):.1f}"]
+        if config.ming_wired_gb > 0:
+            pro_cmd += ["--wired-gb", f"{float(config.ming_wired_gb):.1f}"]
+
+        def _ming_preflight(reusing: bool) -> None:
+            if hostinfo.total_ram_bytes() < 24 * 1024**3:
+                raise ming_image_service.ResidencyUnavailable("Faster Ming-Image needs a 24 GB Mac or more")
+            need_gb = (6.0 if reusing else (34.0 if keep_llm else 16.0)) + (4.0 if tier == "high" else 0.0)
+            if hostinfo.available_bytes() < need_gb * 1024**3:
+                raise ming_image_service.ResidencyUnavailable("Not enough free memory for Faster Ming-Image")
+
+        for i in range(n):
+            seed = (base_seed + i) if base_seed is not None else random.randint(0, 2**31 - 1)
+            png = output_dir / f"cand_{i:02d}_ming_{ts}.png"
+            metrics = output_dir / f"cand_{i:02d}_ming_{ts}.json"
+            if on_log:
+                on_log(f"[ming-image] image {i + 1}/{n}: {tier} (Pro, {aspect}), seed {seed}")
+            try:
+                info = ming_image_service.WORKER.request(
+                    pro_cmd,
+                    dict(
+                        prompt=prompt,
+                        tier=tier,
+                        aspect=str(aspect or "1:1"),
+                        seed=seed,
+                        transparent=bool(config.ming_transparent),
+                        output=str(png),
+                        metrics=str(metrics),
+                    ),
+                    env,
+                    timeout=float(os.environ.get("PHOSPHENE_MING_TIMEOUT_S", "1800")),
+                    on_log=on_log,
+                    register=_register_active_proc,
+                    unregister=_unregister_active_proc,
+                    preflight=_ming_preflight,
+                )
+            except ming_image_service.ResidencyUnavailable:
+                if on_log:
+                    on_log("[ming-image] low free memory; falling back to normal speed")
+                results_offset = i
+                break
+            except RuntimeError as exc:
+                # The worker never started (e.g. the Pro pass lapsed, or a pack for another version):
+                # finish the job at normal speed instead of failing it. A render error the worker
+                # reports, or a stop after the first picture, still fails the job.
+                if i or not str(exc).startswith("Ming-Image Pro worker stopped before"):
+                    raise
+                if on_log:
+                    on_log("[ming-image] Faster could not start; rendering at normal speed")
+                results_offset = i
+                break
+            if tier == "high" and int(info.get("width") or 0) * int(info.get("height") or 0) < 3_000_000:
+                # A worker from before High was added renders its own Standard canvas: keep the job's size.
+                if on_log:
+                    on_log("[ming-image] Faster does not cover High in this install; rendering at normal speed")
+                try:
+                    png.unlink()
+                except OSError:
+                    pass
+                results_offset = i
+                break
+            # Same shape as the normal-speed result below: the queue reads png_path (5.0.93 review H1).
+            results.append({
+                "png_path": str(png), "seed": seed, "engine": "ming-image",
+                "references": 0, "refs_ignored": False,
+                "width": int(info.get("width") or 0), "height": int(info.get("height") or 0),
+                "seconds": float(info.get("total_seconds") or 0.0),
+                "pro_profile": "Ming Faster",
+            })
+        else:
+            return results
+        start_i = results_offset
+    else:
+        start_i = 0
+
+    for i in range(start_i, n):
+        seed = (base_seed + i) if base_seed is not None else random.randint(0, 2**31 - 1)
+        png = output_dir / f"cand_{i:02d}_ming_{ts}.png"
+        metrics = output_dir / f"cand_{i:02d}_ming_{ts}.json"
+        cmd = [
+            config.ming_python_path, "-m", "scripts.ming_image.run",
+            "--model", str(config.ming_model_dir),
+            f"--prompt={prompt}",
+            "--tier", tier,
+            "--aspect", str(aspect or ("match" if used_refs else "1:1")),
+            "--steps", str(int(config.ming_steps or 12)),
+            "--seed", str(seed),
+            "--low-memory", str(config.ming_low_memory or "auto"),
+            "--out", str(png),
+            "--metrics", str(metrics),
+        ]
+        for ref_path in used_refs:
+            cmd += ["--input-image", ref_path]
+        if config.ming_memory_gb > 0:
+            cmd += ["--memory-gb", f"{float(config.ming_memory_gb):.1f}"]
+        if config.ming_wired_gb > 0:
+            cmd += ["--wired-gb", f"{float(config.ming_wired_gb):.1f}"]
+        if config.ming_transparent:
+            cmd += ["--transparent"]
+        if on_log:
+            mode_tag = f"edit, {len(used_refs)} ref(s)" if used_refs else tier
+            on_log(f"[ming-image] image {i + 1}/{n}: {mode_tag} ({aspect}), seed {seed}")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                errors="replace", env=env, start_new_session=True)
+        _register_active_proc(proc)
+        deadline = float(os.environ.get("PHOSPHENE_MING_TIMEOUT_S", "1800"))
+        timed_out = {"v": False}
+
+        def _kill():
+            timed_out["v"] = True
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+        wd = threading.Timer(deadline, _kill)
+        wd.daemon = True
+        wd.start()
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if "low_memory=" in line:
+                        for tok in line.split():
+                            t_clean = tok.strip("(),")
+                            if t_clean.startswith("low_memory="):
+                                config.ming_memory_setting = t_clean.split("=", 1)[1][:24]
+                    if line and on_log:
+                        on_log(line if line.startswith("[ming-image]") else f"[ming-image] {line}")
+            rc = proc.wait()
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            wd.cancel()
+            _unregister_active_proc(proc)
+            if proc.stdout is not None:
+                proc.stdout.close()
+        if timed_out["v"]:
+            raise RuntimeError(f"Ming-Image 0.2 Design exceeded its {deadline:.0f}s deadline and was stopped")
+        if rc in (-15, 143, -9, 137, -2, 130):
+            raise ImageJobCancelled(f"Ming-Image 0.2 Design cancelled by /stop (rc={rc})")
+        if rc != 0:
+            raise RuntimeError(f"Ming-Image 0.2 Design failed with rc={rc}")
+        if not png.exists():
+            raise RuntimeError(f"Ming-Image 0.2 Design finished but no PNG at {png}")
+        info: dict = {}
+        try:
+            info = _json.loads(metrics.read_text())
+        except Exception:
+            pass
+        results.append({
+            "png_path": str(png), "seed": seed, "engine": "ming-image",
+            "references": len(used_refs), "refs_ignored": bool(refs_ignored),
+            "width": int(info.get("width") or 0), "height": int(info.get("height") or 0),
+            "seconds": float(info.get("total_seconds") or 0.0),
+        })
     return results

@@ -1,17 +1,17 @@
 # Phosphene (MacStudioMLX Edition): Local AI Video & Image Studio for Apple Silicon
 
-> **MacStudioMLX Custom Edition (v5.0.73)**: Enhanced with full Arabic UI support (RTL), FLUX 3 Turbo 4-Step for 16GB Macs, Pro feature unlocks, and high-stability memory management.
+> **MacStudioMLX Custom Edition (v5.0.106)**: Enhanced with full Arabic UI support (RTL), FLUX 3 Turbo 4-Step for 16GB Macs, Pro feature unlocks, and high-stability memory management.
 
 **Phosphene is a free, open-source Mac app that makes AI video with sound, pictures, songs and speech on your own Apple Silicon Mac.** It runs LTX-2.5, MiniMax H3 (Hailuo H3), MiniMax-H3-Image, and FLUX 3 locally with Apple MLX: offline, no cloud, no API key, no account, no NVIDIA GPU.
 
-**Current release: v5.0.73 (MacStudioMLX Optimized)** · Apple Silicon M1 to M5 · 16 GB unified memory optimized
+**Current release: v5.0.106 (MacStudioMLX Optimized)** · Apple Silicon M1 to M5 · 16 GB unified memory optimized
 
 ---
 
 ## 🌟 MacStudioMLX Key Features & Enhancements
 
 ### 1. 🌍 Full Arabic Language & RTL Support (دعم كامل للغة العربية)
-- Complete UI translation catalog containing **4,978 strings** (`i18n/studio/ar.json`).
+- Complete UI translation catalog containing **6,240 strings** (`i18n/studio/ar.json`).
 - Native Right-to-Left (`dir="rtl"`) layout across all panels (Storyboard, Video, Image Canvas, Audio/Music, Settings).
 - Toggle between **العربية** and **English** seamlessly in `Settings → Language`.
 

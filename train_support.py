@@ -249,15 +249,14 @@ def _train_weak_advice(verdict: str, preset: str = "", is_style: bool = False) -
                 "LoRA-free.")
     if compact:
         ram = P.TRAIN_PROFILE.get("ram_gb")
-        where = f"{ram} GB" if ram else "under 64 GB"
+        floor = int(getattr(P, "TRAIN_FULL_SLOW_MIN_RAM_GB", 48))
+        where = f"{ram} GB" if ram else f"under {floor} GB"
         return (
-            f"{head} This Mac has {where}, so training runs the compact "
-            "profile — even High is rank 8 / 500 steps / 448px on two of the "
-            "four attention projections, not the rank-32 recipe that was "
-            "graded on a face. No preset on this machine reaches that recipe, "
-            "so this is the hardware and not your photos. More images and "
-            "sharper, more varied ones still help; a 64 GB-class Mac is what "
-            "unlocks the graded recipe."
+            f"{head} This Mac has {where}, which is not enough memory to "
+            "learn a face reliably, so every choice here makes a lighter "
+            "version that catches a look rather than a person. That is the "
+            f"Mac, not your photos. A Mac with {floor} GB or more can learn "
+            "the face properly on High, just more slowly."
         )
     if (preset or "").lower() != "high":
         return (
@@ -458,7 +457,10 @@ def _train_install_dev_transformer(push_log) -> dict:
     if hf_bin is None:
         return {"ok": False, "error": "hf CLI not found on PATH."}
 
-    cmd = [str(hf_bin), "download", repo_id,
+    # hf_command(): a tool whose own Python path went stale (Mac app update,
+    # ticket ZV43XMXP) is started with the Python beside it.
+    hf_cmd = P.hf_command() if (P.HF_BIN is not None and hasattr(P, "hf_command")) else [str(hf_bin)]
+    cmd = [*hf_cmd, "download", repo_id,
            "--include", "transformer-dev.safetensors",
            "--local-dir", str(local_dir)]
 
@@ -474,8 +476,14 @@ def _train_install_dev_transformer(push_log) -> dict:
         P.DOWNLOAD["repo_id"] = repo_id
         P.DOWNLOAD["started_ts"] = time.time()
         P.DOWNLOAD["last_line"] = ""
+        P.DOWNLOAD["error"] = ""
+        P.DOWNLOAD["failed_key"] = None
 
     def _runner():
+        # A failure used to reach the log only: the Train tab kept waiting
+        # with nothing on screen. The reason is kept for /status and the tab.
+        failed = ""
+        tail: list[str] = []
         try:
             push_log(f"[hf] dev transformer download started "
                      f"({repo_id} / transformer-dev.safetensors, ~21 GB — "
@@ -498,6 +506,7 @@ def _train_install_dev_transformer(push_log) -> dict:
                     if line:
                         with P.DOWNLOAD_LOCK:
                             P.DOWNLOAD["last_line"] = line[:200]
+                        tail = (tail + [line])[-12:]
                         push_log(f"[hf:dev] {line[:300]}")
                 else:
                     buf += ch
@@ -506,10 +515,18 @@ def _train_install_dev_transformer(push_log) -> dict:
                 push_log("[hf] dev transformer downloaded successfully.")
             else:
                 push_log(f"[hf] dev transformer download exited with code {rc}.")
+                with P.DOWNLOAD_LOCK:
+                    cancelled = bool(P.DOWNLOAD.get("cancelled"))
+                if not cancelled:
+                    failed = P.model_download_failure_message(" ".join(tail))
         except Exception as exc:
             push_log(f"[hf] dev transformer crashed: {exc}")
+            failed = P.model_download_failure_message(str(exc))
         finally:
             with P.DOWNLOAD_LOCK:
+                if failed:
+                    P.DOWNLOAD["error"] = failed
+                    P.DOWNLOAD["failed_key"] = "ltx_dev_transformer"
                 P.DOWNLOAD["active"] = False
                 P.DOWNLOAD["key"] = None
                 P.DOWNLOAD["repo_id"] = None

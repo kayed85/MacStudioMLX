@@ -1,3 +1,241 @@
+// The app owns all its update paths; Pinokio stores its choice with Studio settings.
+function renderAutomaticUpdates(cur) {
+  const box = document.getElementById('settingsAutomaticUpdates');
+  if (!box) return;
+  const app = window.phosAppUpdate;
+  const native = !!(app && Array.isArray(app.caps) && app.caps.includes('automaticUpdates'));
+  const mac = !!(BOOT && BOOT.distribution === 'mac-app');
+  box.checked = native ? app.automatic !== false : (cur || {}).update_automatically !== false;
+  box.disabled = mac && !native;
+  const help = document.getElementById('settingsUpdatesHelp');
+  if (help) help.textContent = mac && !native
+    ? T('settings.update_app_for_control', 'Update the Mac app to use this switch.')
+    : native
+      ? T('settings.update_all_help', 'Applies to Studio, Pro and the Mac app. When off, choose when to update.')
+      : T('settings.update_automatically_help', 'When off, choose when to update. Downloads you start yourself can still finish.');
+  const state = window._settingsVersionState || null;
+  const target = (app && app.behind) ? app.target
+    : state && state.behind_by > 0 ? state.remote_version : '';
+  const label = document.getElementById('settingsUpdateAvailable');
+  if (label) {
+    label.hidden = !target;
+    label.textContent = target ? T('settings.update_available', 'Update available ({version})', {version: target}) : '';
+  }
+}
+
+async function settingsAutomaticUpdatesChange(box) {
+  const wanted = box.checked;
+  box.disabled = true;
+  if (window.phosAppUpdate && (window.phosAppUpdate.caps || []).includes('automaticUpdates')) {
+    try {
+      window.webkit.messageHandlers.phosphene.postMessage({type: 'setAutomaticUpdates', enabled: wanted});
+      // The native acknowledgement renders the actual persisted value.
+    } catch (e) { box.checked = !wanted; box.disabled = false; }
+    return;
+  }
+  try {
+    const body = new URLSearchParams({update_automatically: String(wanted)});
+    const response = await fetch('/settings', {method: 'POST', body});
+    if (!response.ok) throw new Error('save');
+    if (_settingsCache && _settingsCache.settings) _settingsCache.settings.update_automatically = wanted;
+  } catch (e) {
+    box.checked = !wanted;
+    const statusEl = document.getElementById('settingsStatus');
+    if (statusEl) statusEl.textContent = T('settings.update_choice_not_saved', 'Could not save this choice. Try again.');
+  } finally { box.disabled = false; }
+}
+
+function settingsUpdateNow() {
+  if (window.phosAppUpdate && (window.phosAppUpdate.caps || []).includes('updateAll')) {
+    try { window.webkit.messageHandlers.phosphene.postMessage({type: 'updateAll'}); } catch (e) {}
+  } else {
+    // Both requests are explicit: the off switch never prevents a person's Update click.
+    fetch('/remote/parts_retry', {method: 'POST'}).catch(() => {});
+    versionDoPull({skipConfirm: true});
+  }
+}
+
+// ====== Earlier versions (Settings > Updates) ======
+// version_rollback.py builds the list (releases of the last 10 days, from the What's new file the
+// running Studio carries) and checks what blocks a switch; this draws it. Pinokio switches here (the
+// server moves the checkout and restarts); the Mac app gets the tag through the bridge (native cap
+// 'versionSwitch') and pauses automatic updates while rolled back. Back to latest = the normal Update.
+let _versionsView = null;
+const _VERSION_REFUSALS = {
+  render_running: () => T('settings.versions_render_running', 'A render is running. Switching now would stop it.'),
+  queue_waiting: () => T('settings.versions_queue_waiting', 'Jobs are waiting in the queue. Switching now would stop them.'),
+  download_running: () => T('settings.versions_download_running', 'A model download is running. Switch when it is done.'),
+  update_running: () => T('settings.versions_update_running', 'An update is being finished. Switch when it is done.'),
+  local_edits: () => T('settings.versions_local_edits', 'This Studio folder has local code changes. Keep or undo them first; nothing is thrown away.'),
+  not_main: () => T('settings.versions_not_main', 'This Studio copy is not on the main line, so it cannot switch versions.'),
+  not_checkout: () => T('settings.versions_not_checkout', 'This Studio copy cannot switch versions.'),
+  data_newer: () => T('settings.versions_data_newer', 'This version cannot read some of your newer saved work, so it is not offered.'),
+  not_found: () => T('settings.versions_not_found', 'That version could not be downloaded. Check the internet connection and try again.'),
+  not_released: () => T('settings.versions_not_found', 'That version could not be downloaded. Check the internet connection and try again.'),
+  not_offered: () => T('settings.versions_not_offered', 'That version is no longer offered.'),
+  switching: () => T('settings.versions_switching', 'Switching versions… the Studio restarts by itself.'),
+  needs_app: () => T('settings.versions_needs_app', 'Update the Phosphene app first to switch Studio versions.'),
+  pro_mac_app: () => T('settings.versions_pro_mac_app', 'Going back to an earlier version is not available for Pro in the Mac app yet. Your Pro version stays.'),
+};
+function _versionRefusalText(r) {
+  const f = r && _VERSION_REFUSALS[r.code];
+  return f ? f() : T('settings.versions_failed', 'The switch did not happen. Nothing was changed. Try again.');
+}
+function _versionDate(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso + 'T12:00:00').toLocaleDateString(i18nLang() || undefined, {day: 'numeric', month: 'short'});
+  } catch (e) { return iso; }
+}
+function _appVersionSwitch() {
+  const a = window.phosAppUpdate;
+  return !!(a && Array.isArray(a.caps) && a.caps.includes('versionSwitch'));
+}
+function _postVersionSwitch(tag) {
+  try { window.webkit.messageHandlers.phosphene.postMessage({type: 'versionSwitch', tag}); return true; }
+  catch (e) { return false; }
+}
+function renderRolledBackLine(v) {
+  const box = document.getElementById('settingsRolledBack');
+  if (!box) return;
+  const app = window.phosAppUpdate;
+  const rb = (v && v.rolled_back) || (app && app.rolledBack) || null;
+  box.hidden = !rb;
+  box.textContent = '';
+  if (!rb) return;
+  const to = String(rb.to || '').replace(/^v/, '');
+  const span = document.createElement('span');
+  span.textContent = T('settings.versions_rolled_back', "You're on {version} (rolled back)", {version: to});
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'ghost-btn';
+  b.textContent = T('settings.versions_update_to_latest', 'Update to latest');
+  b.addEventListener('click', settingsBackToLatest);
+  box.append(span, document.createTextNode(' · '), b);
+}
+async function settingsBackToLatest() {
+  try { await fetch('/version/rollback/latest', {method: 'POST'}); } catch (e) {}
+  if (isMacApp()) {
+    if (!(_appVersionSwitch() && _postVersionSwitch('latest'))) settingsUpdateNow();
+    return;
+  }
+  versionDoPull({skipConfirm: true});
+}
+// The top bar's Earlier versions button (topbar.js, 30 Nov 2026): Settings opens with Earlier versions open and in view.
+function openEarlierVersions() {
+  if (typeof openSettingsModal === 'function') openSettingsModal();
+  const box = document.getElementById('settingsVersions');
+  if (!box) return;
+  if (!box.open) box.open = true; else renderEarlierVersions();   // opening runs its ontoggle, which draws the list
+  requestAnimationFrame(() => {
+    box.scrollIntoView({behavior: 'auto', block: 'start'});
+    const sum = box.querySelector('summary'); if (sum) sum.focus({preventScroll: true});
+  });
+}
+async function renderEarlierVersions() {
+  const list = document.getElementById('settingsVersionsList');
+  const note = document.getElementById('settingsVersionsNote');
+  if (!list) return;
+  let v;
+  try {
+    v = await (await fetch('/version/rollback?lang=' + encodeURIComponent(i18nLang() || ''))).json();
+  } catch (e) { return; }
+  _versionsView = v;
+  renderRolledBackLine(v);
+  const refusal = v.refusal;
+  const needsApp = v.install === 'mac-app' && !_appVersionSwitch();
+  note.textContent = '';
+  note.hidden = true;
+  if (v.pending) {
+    note.hidden = false;
+    note.append(T('settings.versions_waiting', 'Switching to {version} after the queue finishes.', {version: String(v.pending.tag).replace(/^v/, '')}), ' ');
+    const c = document.createElement('button');
+    c.type = 'button'; c.className = 'ghost-btn';
+    c.textContent = T('settings.versions_cancel', 'Cancel');
+    c.addEventListener('click', async () => {
+      await fetch('/version/rollback', {method: 'POST', body: new URLSearchParams({when: 'cancel'})});
+      renderEarlierVersions();
+    });
+    note.appendChild(c);
+    if (v.pending.ready && v.install === 'mac-app') settingsUseVersion(v.pending.tag);
+    else setTimeout(() => { if (document.getElementById('settingsVersions')?.open) renderEarlierVersions(); }, 4000);
+  } else if (needsApp || (refusal && !refusal.can_wait)) {
+    note.hidden = false;
+    note.textContent = needsApp ? _VERSION_REFUSALS.needs_app() : _versionRefusalText(refusal);
+  } else if (v.busy) {
+    note.hidden = false;
+    note.textContent = _VERSION_REFUSALS.switching();
+  }
+  list.textContent = '';
+  for (const r of v.releases || []) {
+    const li = document.createElement('li');
+    li.className = 'versions-row' + (r.current ? ' is-current' : '');
+    const meta = document.createElement('div');
+    meta.className = 'versions-meta';
+    const head = document.createElement('div');
+    head.className = 'versions-head';
+    head.textContent = r.version + (r.date ? ' · ' + _versionDate(r.date) : '');
+    const line = document.createElement('div');
+    line.className = 'versions-line';
+    line.textContent = r.silent ? T('settings.versions_fixes', 'Fixes and reliability') : r.line;
+    meta.append(head, line);
+    li.appendChild(meta);
+    if (r.current) {
+      const tag = document.createElement('span');
+      tag.className = 'versions-current';
+      tag.textContent = T('settings.versions_this_version', 'This version');
+      li.appendChild(tag);
+    } else if (r.blocked) {
+      const why = document.createElement('span');
+      why.className = 'versions-blocked';
+      why.textContent = _VERSION_REFUSALS.data_newer();
+      li.appendChild(why);
+    } else {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'ghost-btn';
+      b.textContent = T('settings.versions_use', 'Use {version}', {version: r.version});
+      b.disabled = needsApp || v.busy || !!v.pending || !!(refusal && !refusal.can_wait);
+      b.addEventListener('click', () => settingsUseVersion(r.tag, b));
+      li.appendChild(b);
+    }
+    list.appendChild(li);
+  }
+}
+async function settingsUseVersion(tag, button) {
+  const note = document.getElementById('settingsVersionsNote');
+  if (button) button.disabled = true;
+  let res, d = {};
+  try {
+    res = await fetch('/version/rollback', {method: 'POST', body: new URLSearchParams({tag, when: 'now'})});
+    d = await res.json();
+  } catch (e) { d = {code: 'failed'}; }
+  note.hidden = false;
+  note.textContent = '';
+  if (d.ok && d.handoff === 'app') {
+    note.textContent = _postVersionSwitch(tag) ? _VERSION_REFUSALS.switching() : _VERSION_REFUSALS.needs_app();
+    return;
+  }
+  if (d.ok) { note.textContent = _VERSION_REFUSALS.switching(); return; }
+  note.append(_versionRefusalText(d), ' ');
+  if (d.can_wait) {
+    const w = document.createElement('button');
+    w.type = 'button'; w.className = 'ghost-btn';
+    w.textContent = T('settings.versions_after_queue', 'After the queue finishes');
+    w.addEventListener('click', async () => {
+      await fetch('/version/rollback', {method: 'POST', body: new URLSearchParams({tag, when: 'after_queue'})});
+      renderEarlierVersions();
+    });
+    note.appendChild(w);
+  }
+  if (button) button.disabled = false;
+}
+
+function settingsUpdatesWhatsNew() {
+  // The release page includes the available version, even before it is installed.
+  window.open(siteLink('/changelog/', 'changelog', 'settings'), '_blank', 'noopener');
+}
+
 // webapp/js/settings.js — extracted verbatim from the panel page's inline
 // script block (slice 3 of docs/ARCHITECTURE.md). ES module: top-level
 // declarations are module-private; the publish block at the bottom is
@@ -143,8 +381,9 @@ function updateModelsCard(s) {
   // ----- Offer the active video model on a first run ----------------------
   if (!baseOk && currentMode !== 'image' && document.body.dataset.engine !== 'h3' && document.body.dataset.workflow !== 'audio') {
     card.style.display = '';
-    card.classList.add('state-warn');
-    icon.innerHTML = '<svg class="ph" aria-hidden="true"><use href="#ph-warning-fill"/></svg>';
+    // An offer, not a warning: not having the video model is a choice the
+    // first-run chooser allows. Only a refused download below turns it amber.
+    icon.innerHTML = '<svg class="ph" aria-hidden="true"><use href="#ph-download-simple"/></svg>';
     title.textContent = T('settings.get_the_video_model', 'Get the video model');
     // Mac app: the app is fetching the base set itself (app_models.json).
     // Say so and offer no second Download - two fetchers on one pack is not
@@ -168,6 +407,7 @@ function updateModelsCard(s) {
     // (disk space, a missing drive): say why, keep the button.
     const rescue = s.app_models_rescue;
     if (rescue && rescue.state === 'refused' && rescue.error) {
+      card.classList.add('state-warn');
       sub.textContent = rescue.error;
       setActions(`<button onclick="downloadFirstVideo()">${T('settings.try_again', 'Try again')}</button>`
         + `<button class="ghost" onclick="openModelsModal()">${T('settings.all_models', 'All models')}</button>`);
@@ -195,9 +435,17 @@ function updateModelsCard(s) {
     const parts = [];
     if (needBase) parts.push(`${pBase ? pBase.name : T('settings.the_base_model', 'The base model')} (~${pBase ? pBase.size : '?'})`);
     if (needEnc) parts.push(`${pEnc ? pEnc.name : T('settings.its_text_encoder', 'its text encoder')} (~${pEnc ? pEnc.size : '?'})`);
-    sub.textContent = T('settings.recommended_for_your_first_video', 'Recommended for your first video. ') + parts.join(' and ')
-      + T('settings.download_once_then_make_videos', '. Download once, then make videos locally. Images and songs have their own models.');
-    setActions(`<button onclick="downloadFirstVideo()">${T('settings.download_video_models', 'Download video models')}</button>`
+    const needGb = [needBase && pBase, needEnc && pEnc].filter(Boolean).reduce((sum, p) => sum + (Number(p.size_gb) || 0), 0);
+    // Nothing of it here (a new install that chose something else): plain words, no
+    // engineering pack names. A half-finished install keeps naming what is missing.
+    sub.textContent = s.base_absent
+      ? T('settings.video_first_plain', 'Video with sound is not on this Mac yet. Download it once, then make videos on your Mac. Pictures and songs have their own models.')
+      : T('settings.recommended_for_your_first_video', 'Recommended for your first video. ') + parts.join(' and ')
+        + T('settings.download_once_then_make_videos', '. Download once, then make videos locally. Images and songs have their own models.');
+    const downloadLabel = needGb
+      ? T('settings.download_video_size', 'Download ({size} GB)', {size: needGb.toLocaleString(document.documentElement.lang || 'en', {maximumFractionDigits: 1})})
+      : T('settings.download_video_models', 'Download video models');
+    setActions(`<button onclick="downloadFirstVideo()">${downloadLabel}</button>`
       + `<button class="ghost" onclick="setMode('image')">${T('settings.try_images', 'Try images')}</button>`
       + `<button class="ghost" onclick="openModelsModal()">${T('settings.all_models', 'All models')}</button>`);
     return;
@@ -569,8 +817,7 @@ let _bugCtxCache = null;
 // nothing to act on. The required box above the details is checked here,
 // with inline copy (never alert()), and the server checks it again.
 const BUG_WHAT_MIN = 10;
-const BUG_WHAT_HINT = T('settings.a_sentence_or_two_in', "A sentence or two in your own words. The log below is ")
-  + T('settings.attached_for_you_but_it', "attached for you, but it can't tell us what you saw.");
+const BUG_WHAT_HINT = T('settings.own_words_hint', 'A sentence or two in your own words. Diagnostics say what your Mac did, but not what you saw.');
 const BUG_WHAT_SHORT = T('settings.please_tell_us_what_went', 'Please tell us what went wrong in a sentence or two ')
   + T('settings.at_least', '(at least ') + BUG_WHAT_MIN + T('settings.characters_e_g_the_render', ' characters), e.g. "The render stopped at ')
   + T('settings.40_and_the_card_says', '40% and the card says helper failed." Without it we can\'t tell what to fix.');
@@ -642,27 +889,141 @@ function bugSubmitLabel() {
 function bugTargetCopy() {
   const hint = document.getElementById('bugModalHint');
   const x = document.getElementById('bugNoGithubLink');
+  const mailBtn = document.getElementById('bugMailBtn');
   const mail = bugTarget() === 'mail';
   if (hint && mail) {
-    hint.textContent = T('settings.opens_an_email_to_the', 'Opens an email to the Phosphene team. Environment info, version, and the recent log (errors first) are filled in for you.');
+    hint.textContent = T('settings.opens_an_email_diag', 'Opens an email to the Phosphene team with your message. Diagnostics go with it while “Include diagnostics” is ticked.');
   }
   if (x) x.hidden = mail;
+  if (mailBtn) mailBtn.hidden = mail;
 }
-async function openBugModal() {
+// 29 Nov 2026 (support diagnostics): which part of the Studio the form was opened from, so Support
+// knows where the person was. Closed words only (support_diagnostics.SCREENS).
+function supportScreen() {
+  const settings = document.getElementById('settingsModal');
+  if (settings && settings.style.display && settings.style.display !== 'none') return 'settings';
+  const wf = (document.body && document.body.dataset && document.body.dataset.workflow) || '';
+  const map = {audio: 'audio', editor: 'editor', storyboard: 'storyboard', characters: 'characters',
+               train: 'train', image: 'image', music: 'music', video: 'video', oneshot: 'video'};
+  return map[wf] || (wf ? 'unknown' : 'video');
+}
+// The box above Send: "Include diagnostics so we can help faster (recommended)". Ticked every time
+// the form opens; unticked, the message goes alone. "See what's sent" shows the exact JSON the
+// Studio froze for this form (the same bytes it uploads).
+let _bugDiag = null;            // {id, diagnostics} from /panel/support-diagnostics
+let _bugKind = 'bug';
+let _bugScreen = 'unknown';
+function bugDiagOn() {
+  const el = document.getElementById('bugDiagCheck');
+  return !!(el && el.checked);
+}
+async function bugDiagLoad() {
+  if (_bugDiag) return _bugDiag;
+  const r = await fetch('/panel/support-diagnostics?screen=' + encodeURIComponent(_bugScreen));
+  if (!r.ok) throw new Error('support-diagnostics: ' + r.status);
+  _bugDiag = await r.json();
+  return _bugDiag;
+}
+async function toggleBugDiagView(ev) {
+  if (ev && ev.preventDefault) ev.preventDefault();
+  const view = document.getElementById('bugDiagView');
+  if (!view) return;
+  if (!view.hidden) { view.hidden = true; return; }
+  view.hidden = false;
+  view.textContent = T('settings.loading', 'Loading…');
+  try {
+    const d = await bugDiagLoad();
+    view.textContent = JSON.stringify(d.diagnostics, null, 2);
+  } catch (err) {
+    view.textContent = T('settings.diag_unavailable', 'Diagnostics could not be read on this Mac. Your message can still be sent.');
+  }
+}
+function bugDiagCheckChanged() {
+  const row = document.getElementById('bugDiagRow');
+  if (row) row.classList.toggle('is-off', !bugDiagOn());
+}
+// Short facts for an email reader, from the payload itself (never more than it holds).
+function bugDiagEnvLines(d) {
+  const x = (d && d.diagnostics) || {};
+  const mac = [x.chip, x.ram_gb ? x.ram_gb + ' GB' : ''].filter(Boolean).join(' · ');
+  return ['## Environment',
+    '- Phosphene: ' + (x.panel_version || x.app_version || 'unknown') + (x.distribution ? ' (' + x.distribution + ')' : ''),
+    '- ' + (x.os || 'macOS') + (mac ? ' · ' + mac : '')].join('\n');
+}
+// Called on every send path with the composed body. Box unticked (or absent): the body unchanged,
+// nothing fetched, nothing uploaded. Ticked: the Studio uploads the frozen payload and the email
+// carries the code the server answers; a code from Support (S-...) attaches it to that request.
+// Offline: the short environment lines only, and the message still goes.
+async function bugDiagApply(body) {
+  const code = String(document.getElementById('bugCode')?.value || '').trim().toUpperCase();
+  if (!bugDiagOn()) return body;
+  let d = null;
+  try { d = await bugDiagLoad(); } catch (_) { d = null; }
+  let line = '';
+  try {
+    const r = await fetch('/panel/support-diagnostics/send', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: d && d.id, screen: _bugScreen, code: /^S-[A-Z2-9]{8}$/.test(code) ? code : ''}),
+    });
+    const res = await r.json();
+    if (res && res.ok && res.code) {
+      line = T('settings.diag_code_line', 'Diagnostics code: {code}', {code: res.code});
+    }
+  } catch (_) { /* offline: the email still goes, with the short lines below */ }
+  const env = d ? bugDiagEnvLines(d) : '';
+  return [body.replace(/\s*$/, ''), env, line].filter(Boolean).join('\n\n') + '\n';
+}
+// kind: 'bug' (Report a bug) or 'question' (Contact support). Inside the Mac app both open the
+// app's own Support centre on that door, where the same box sits above Send.
+async function openBugModal(kind, screen) {
+  _bugKind = kind === 'question' ? 'question' : 'bug';
+  _bugScreen = screen || supportScreen();
+  _bugDiag = null;
+  if (window.__phosTopbarCorner) {
+    try {
+      window.webkit.messageHandlers.phosphene.postMessage(
+        {type: 'openSupport', kind: _bugKind, source: _bugKind === 'bug' ? 'bug_button' : 'support', screen: _bugScreen});
+      return;
+    } catch (_) { /* not the Mac app after all: the Studio form below */ }
+  }
   const modal = document.getElementById('bugModal');
   modal.style.display = 'flex';
+  modal.dataset.kind = _bugKind;
   const titleEl = document.getElementById('bugTitle');
   const bodyEl = document.getElementById('bugBody');
   const crashRow = document.getElementById('bugCrashRow');
   const crashLabel = document.getElementById('bugCrashLabel');
   const statusEl = document.getElementById('bugStatus');
   const submitBtn = document.getElementById('bugSubmitBtn');
+  const head = document.getElementById('bugModalTitle');
+  const label = document.getElementById('bugWhatLabel');
+  if (label) {
+    if (!label.dataset.bugHtml) label.dataset.bugHtml = label.innerHTML;
+    if (_bugKind === 'bug') label.innerHTML = label.dataset.bugHtml;
+    else {
+      label.textContent = T('settings.your_message', 'Your message') + ' ';
+      const req = document.createElement('span');
+      req.className = 'bug-what-req';
+      req.textContent = T('settings.required', 'required');
+      label.appendChild(req);
+    }
+  }
+  if (head) head.textContent = _bugKind === 'bug' ? T('settings.report_a_bug', 'Report a bug') : T('settings.contact_support', 'Contact support');
   // Clear stale state in case the user opens twice in a row.
-  titleEl.value = '[bug] ';
+  titleEl.value = _bugKind === 'bug' ? '[bug] ' : '';
   const whatEl = document.getElementById('bugWhat');
   if (whatEl) whatEl.value = '';
   bugWhatShow(false);
-  bodyEl.value = 'Loading environment…';
+  const diagEl = document.getElementById('bugDiagCheck');
+  if (diagEl) diagEl.checked = true;                 // on by default, every time
+  bugDiagCheckChanged();
+  const view = document.getElementById('bugDiagView');
+  if (view) { view.hidden = true; view.textContent = ''; }
+  const codeEl = document.getElementById('bugCode');
+  if (codeEl) codeEl.value = '';
+  // The environment and the log no longer sit in this box: they travel as the diagnostics above
+  // Send (ticked by default), so unticking really sends the message alone.
+  bodyEl.value = _bugKind === 'bug' ? '## What I was doing\n\n\n## Expected\n\n' : '';
   statusEl.textContent = '';
   submitBtn.disabled = false;
   submitBtn.textContent = bugSubmitLabel();
@@ -670,37 +1031,16 @@ async function openBugModal() {
   // A finished report rewires this button to "Done — close"; without this
   // the NEXT report's "Open GitHub issue" just closed the dialog.
   submitBtn.onclick = submitBugReport;
+  setTimeout(() => document.getElementById('bugWhat')?.focus(), 50);
   try {
     const r = await fetch('/panel/bug-context');
     if (!r.ok) throw new Error('bug-context: ' + r.status);
     _bugCtxCache = await r.json();
   } catch (err) {
-    bodyEl.value = '## Environment\n- (server context unavailable: ' + err + ')\n\n'
-      + '## What I was doing\n\n\n## Expected\n\n';
-    setTimeout(() => document.getElementById('bugWhat')?.focus(), 50);
     crashRow.style.display = 'none';
     return;
   }
   const c = _bugCtxCache;
-  const tail = (c.logTail || []).join('\n') || '(no recent log lines)';
-  bodyEl.value =
-`## Environment
-- Phosphene version: ${c.version}${c.commit ? ' (' + c.commit + ')' : ''}
-- Branch: ${c.branch}
-- macOS: ${c.macOS || 'unknown'}
-- Mac: ${c.hwModel || 'unknown'} · ${c.ramGB || '?'} GB RAM
-
-## What I was doing
-
-
-## Expected
-
-
-## Logs / repro
-\`\`\`
-${tail}
-\`\`\`
-`;
   // Crash-report checkbox only when there's something to bundle.
   // SYS-12: default OFF, per report (was pre-ticked). Zipping a crash log
   // into a public GitHub issue should be something the reporter chooses
@@ -713,9 +1053,6 @@ ${tail}
   } else {
     crashRow.style.display = 'none';
   }
-  // Focus the required "What happened?" box — the one thing only the
-  // person filing the report can supply.
-  setTimeout(() => document.getElementById('bugWhat')?.focus(), 50);
 }
 function closeBugModal() {
   document.getElementById('bugModal').style.display = 'none';
@@ -770,7 +1107,8 @@ async function emailBugDiagnostics() {
     return;
   }
   const notice = T('settings.email_full_diagnostics_copied', 'The full diagnostics are copied. Paste them into the email.');
-  const mail = bugEmailLink(title, body, notice);
+  // The diagnostics code goes into the email itself (after the copy, which needs the click's gesture).
+  const mail = bugEmailLink(title, typeof bugDiagApply === 'function' ? await bugDiagApply(body) : body, notice);
   statusEl.textContent = mail.cut ? notice :
     T('settings.email_diagnostics_copied', 'Diagnostics copied. Your mail app will open with the report.');
   window.location.href = mail.url;
@@ -787,13 +1125,14 @@ async function submitBugReport() {
   }
   const what = bugWhatText();
   const title = bugComposeTitle(document.getElementById('bugTitle').value, what);
-  const body = bugComposeBody(document.getElementById('bugBody').value, what);
+  let body = bugComposeBody(document.getElementById('bugBody').value, what);
   const includeCrashEl = document.getElementById('bugCrashCheck');
   const includeCrash = includeCrashEl && document.getElementById('bugCrashRow').style.display !== 'none'
     ? !!includeCrashEl.checked : false;
   submitBtn.disabled = true;
   submitBtn.textContent = T('settings.working', 'Working…');
   statusEl.textContent = T('settings.building_issue', 'Building issue…');
+  body = await bugDiagApply(body);
   try {
     const r = await fetch('/panel/bug-report', {
       method: 'POST',
@@ -877,6 +1216,8 @@ async function refreshStorageSection() {
   const button = document.getElementById('storageCleanup');
   button.textContent = `Free up ${d.reclaimable_label}`;
   button.disabled = !d.reclaimable;
+  // Nothing superseded: no "Free up 0 GB" button (owner, 29 Nov 2026).
+  button.hidden = !d.reclaimable;
 
 }
 
@@ -972,6 +1313,10 @@ async function openSettingsModal() {
   }
   const cur = _settingsCache.settings;
   const presets = _settingsCache.presets;
+  try { window._settingsVersionState = await (await fetch('/version')).json(); } catch (e) {}
+  renderAutomaticUpdates(cur);
+  if (document.getElementById('settingsVersions')?.open) renderEarlierVersions();
+  else fetch('/version/rollback').then(r => r.json()).then(renderRolledBackLine).catch(() => {});
   renderNotifyState(cur || {});
   applyAppearance();
   // Render preset cards (Standard, Video production, Web, Custom).
@@ -1062,6 +1407,7 @@ async function openSettingsModal() {
       if (h3s.bf16_fits === false && ditSelect.value === 'bf16') ditSelect.value = 'auto';
     }
   }
+  renderH3SourceRow();
 
   renderGroupBaseline();
   renderTokenRows(cur);
@@ -1866,27 +2212,221 @@ _applyHdrPillAvailability();
 let proReturnFocus = null;
 // `where` names the door it was opened from, a closed slug (PRO_HINT_WHERE in mlx_ltx_panel.py, docs/ANALYTICS.md):
 // topbar, remote_hint, your_pro, feature_gate (a locked Pro feature; the default for any caller that names none).
-const PRO_OPEN_WHERE = ['topbar', 'remote_hint', 'your_pro', 'feature_gate'];
-function proUiEvent(props) { if (typeof _uiEvent === 'function') _uiEvent('pro_click', props); }
-function openProModal(opener = null, where = null) {
+// models_tag / models_row (30 Nov 2026): a Pro add-on's "Pro" tag and its "See what Pro adds" on the Models page.
+const PRO_OPEN_WHERE = ['topbar', 'remote_hint', 'your_pro', 'feature_gate', 'ming_speed', 'settings', 'star_card', 'models_tag', 'models_row'];
+// The door (30 Nov 2026): which button opened this window, as the Pro door scheme names it (`topbar`, `star_card`,
+// `chip.<perk>` for a locked Pro control, `refusal.<perk>` when the Studio refused a Free Mac). The plan buttons send
+// it with the checkout (POST /pro/checkout `door`), so a sale names the button that led to it. A locked feature's
+// door also names it in the window's head: "References is part of Pro".
+const PRO_DOOR_RE = /^[a-z0-9]+(?:[._-][a-z0-9]+){0,7}$/;
+let proDoor = 'topbar';
+// perk id (pro_perks.json, the PRO chips' data-pro-feature) -> the kicker; only perks that really lock a control.
+const PRO_KICKERS = {
+  'h3-references': () => T('proModal.kicker_references', 'References is part of Pro'),
+  'revoice': () => T('proModal.kicker_revoice', 'Re-voice is part of Pro'),
+  'ltx-crisper-detail': () => T('proModal.kicker_crisper', 'Crisper detail is part of Pro'),
+  'h3-flex-turbo': () => T('proModal.kicker_flex_turbo', 'Faster Flex Turbo is part of Pro'),
+  'vertical-ai-fill': () => T('proModal.kicker_ai_fill', 'Make it vertical (AI fill) is part of Pro'),
+};
+function proKickerApply(door) {
+  const k = document.getElementById('proKicker'), eb = document.getElementById('proEyebrow');
+  if (!k) return;
+  const m = /^(?:chip|refusal)\.([a-z0-9-]+)$/.exec(door || '');
+  const f = m && PRO_KICKERS[m[1]];
+  const text = f ? f() : '';
+  k.textContent = text;
+  k.hidden = !text;
+  if (eb) eb.hidden = !!text;
+}
+// Doors that are about a licence someone already has: the window opens on the licence row, not the sales top.
+const PRO_LICENCE_DOORS = ['remote_hint', 'your_pro', 'settings'];
+function proUiEvent(props) {
+  // The Studio top bar retains its selected-layout click tag (bar=v1).
+  if (props && props.where === 'topbar' && globalThis.topbarTag) props = {...props, bar: globalThis.topbarTag};
+  if (typeof _uiEvent === 'function') _uiEvent('pro_click', props);
+}
+// The window's clips (the race, the Pro-only examples, the iPhone film) load only when scrolled into view and
+// play muted on a loop only while visible; with reduced motion they show their still and a play control.
+let proMediaObserver = null;
+function proMediaWatch() {
+  const modal = document.getElementById('proModal');
+  if (!modal) return;
+  const still = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const show = vid => {
+    const isNew = !!vid.closest('.pro-new-media');
+    if (isNew && still) {
+      if (vid.dataset.poster && !vid.getAttribute('poster')) vid.poster = vid.dataset.poster;
+      return;
+    }
+    if (vid.dataset.src && !vid.getAttribute('src')) vid.src = vid.dataset.src;
+    if (still) vid.controls = true; else vid.play().catch(() => {});
+  };
+  if (proMediaObserver) proMediaObserver.disconnect();
+  proNewMediaCheck(!!still);
+  if (typeof IntersectionObserver !== 'function') { modal.querySelectorAll('video').forEach(show); return; }
+  proMediaObserver = new IntersectionObserver(entries => entries.forEach(en => {
+    if (en.isIntersecting) show(en.target); else en.target.pause();
+  }), { root: modal.querySelector('.dlg-body'), rootMargin: '120px 0px' });
+  modal.querySelectorAll('video').forEach(v => proMediaObserver.observe(v));
+}
+function openProModal(opener = null, where = null, plan = null, door = null) {
   const modal = document.getElementById('proModal');
   if (modal.style.display !== 'none') return;
   proReturnFocus = opener || document.activeElement;
   const oid = opener && opener.id;
-  if (!PRO_OPEN_WHERE.includes(where)) where = oid === 'proBtn' ? 'topbar' : oid === 'rmWaitSettings' ? 'remote_hint' : 'feature_gate';
+  if (!PRO_OPEN_WHERE.includes(where)) where = oid === 'proBtn' ? 'topbar' : oid === 'rmWaitSettings' ? 'remote_hint' : oid === 'settingsProBtn' ? 'settings' : 'feature_gate';
+  proDoor = typeof door === 'string' && door.length <= 64 && PRO_DOOR_RE.test(door) ? door
+    : where === 'feature_gate' ? 'unknown' : where;
   proUiEvent({where, action: 'open'});
+  proKickerApply(proDoor);
   modal.style.display = 'flex';
-  proThisMacRender();
+  proFoldReset();
+  proLicenceFrom = 'row';
+  proFoundingRing(plan === 'founding' || plan === 'founding_cny' || (opener && opener.dataset && opener.dataset.proPlan === 'founding'));
+  proCheckoutHrefs();
+  proCnyApply();
+  proWindowLoad();
   proFeatureListRender();
-  proLicenceLoad();
-  // Media in a dialog plays muted on a loop while it is open, like What's new (none of it with reduced motion).
-  const vid = document.getElementById('proCompareVideo');
-  if (vid) {
-    if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) vid.controls = true;
-    else vid.play().catch(() => {});
-  }
-  (modal.querySelector('.dlg') || modal.querySelector('button')).focus({preventScroll: true});
+  proNewDecorate();
+  // A licence door (Settings > Pro, Your Pro's "Your licence", Remote's "Open Pro settings") and a saved key that
+  // stopped working (the offline pass ran out, the paid period ended) land on the licence row, field focused.
+  const toLicence = PRO_LICENCE_DOORS.includes(where);
+  proLicenceLoad().then(l => { if (!toLicence && l && l.licensed && !l.pro) proGoLicence('entry'); });
+  proMediaWatch();
+  if (toLicence) proGoLicence('entry');
+  else (modal.querySelector('.dlg') || modal.querySelector('button')).focus({preventScroll: true});
 }
+// ---- The short window (fix, owner 29 Nov 2026): plans + licence row first, the value behind one opener ----------
+let proLicenceFrom = 'row';                 // which way someone reached the field: row, topbar, entry, paste
+function proFoldReset() {
+  const more = document.getElementById('proMore'), btn = document.getElementById('proMoreBtn');
+  if (more) more.hidden = true;
+  if (btn) { btn.setAttribute('aria-expanded', 'false'); btn.closest('.pro-more-open').hidden = false; }
+  const body = document.querySelector('#proModal .dlg-body'); if (body) body.scrollTop = 0;
+}
+function proExpand() {
+  const more = document.getElementById('proMore'), btn = document.getElementById('proMoreBtn');
+  if (!more || !more.hidden) return;
+  more.hidden = false;
+  if (btn) { btn.setAttribute('aria-expanded', 'true'); btn.closest('.pro-more-open').hidden = true; }
+  proUiEvent({where: 'pro_modal', action: 'expand'});
+  // behavior 'auto' follows the CSS: the window's body scrolls smoothly, and not at all with reduced motion.
+  more.scrollIntoView({behavior: 'auto', block: 'start'});
+}
+// A door that names a feature (the Models page's Pro tags, 30 Nov 2026): open the long part and bring that feature into
+// view: its own tile in "What only Pro can do", else the speed-up card it belongs to. Not counted as `expand` (that one
+// answers "does anyone press See everything Pro does"); the door's own `open` already says where it came from.
+function proShowPerk(perk) {
+  const modal = document.getElementById('proModal');
+  if (!modal || modal.style.display === 'none' || !perk) return;
+  const more = document.getElementById('proMore'), btn = document.getElementById('proMoreBtn');
+  if (more && more.hidden) {
+    more.hidden = false;
+    if (btn) { btn.setAttribute('aria-expanded', 'true'); btn.closest('.pro-more-open').hidden = true; }
+  }
+  const sel = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(perk) : perk;
+  const card = /^h3-/.test(perk) ? 'proValueH3' : /^ltx-/.test(perk) ? 'proValueLtx' : 'proValueOnly';
+  const pick = () => {
+    const tile = modal.querySelector(`[data-perk="${sel}"]`);
+    const sec = document.getElementById(card);
+    const target = tile || (sec && !sec.hidden ? sec : document.getElementById('proValueOnly'));
+    if (!target) return;
+    target.scrollIntoView({behavior: 'auto', block: 'start'});
+    target.classList.add('pro-perk-here');
+    setTimeout(() => target.classList.remove('pro-perk-here'), 2400);
+  };
+  // The gallery and the speed cards fill in from /pro/window; look again once they have.
+  requestAnimationFrame(pick);
+  setTimeout(pick, 450);
+}
+// ---- New in Pro strip + "See what Pro adds" cards (5.0.102 showcase, PREVIEW until the owner's yes) -------------------
+// One obvious switch for Pose Transfer (deferred from 5.0.102 to 5.0.103): flip to true to restore its tile, card photo
+// and Free bullet without rewriting any markup.
+const PRO_SHOWCASE_POSE = false;
+// Edition marks reuse the approved words ("Pro", "Free", "New in Pro"). A clip or picture whose file is not there yet
+// shows a labelled placeholder frame instead of a black box, so real files drop into assets/pro/window/new/ with no
+// code change (names = the showcase's final/MANIFEST.json).
+function proNewDecorate() {
+  const modal = document.getElementById('proModal');
+  if (!modal) return;
+  modal.querySelectorAll('[data-pose-showcase]').forEach(el => { el.hidden = !PRO_SHOWCASE_POSE; });
+  const freeFigs = modal.querySelector('.pro-new-freecard .pro-new-figs');
+  if (freeFigs) freeFigs.classList.toggle('pro-new-figs-one', !PRO_SHOWCASE_POSE);
+  modal.querySelectorAll('.pro-new-ed').forEach(el => {
+    el.textContent = el.dataset.ed === 'free' ? T('pro.free', 'Free') : T('topbar.pro', 'Pro');
+  });
+  const k = document.getElementById('proNewKicker');
+  if (k) k.textContent = T('whatsnew.new_in_pro', 'New in Pro');
+}
+function proNewMediaCheck(still = false) {
+  document.querySelectorAll('#proModal .pro-new-media').forEach(fig => {
+    if (fig.closest('[data-pose-showcase][hidden]')) return;      // the switched-off Pose tile/figure: never probe its media
+    if (fig.dataset.checked) return;
+    fig.dataset.checked = '1';
+    const pending = () => fig.classList.add('pro-media-pending');
+    const img = fig.querySelector('img');
+    if (img) {
+      if (img.dataset.src && !img.getAttribute('src')) img.src = img.dataset.src;
+      if (img.complete && !img.naturalWidth && img.getAttribute('src')) pending();
+      img.addEventListener('error', pending);
+      return;
+    }
+    const vid = fig.querySelector('video');
+    if (!vid) return;
+    const posterUrl = vid.dataset.poster || vid.getAttribute('poster') || '';
+    if (posterUrl && !vid.getAttribute('poster')) vid.poster = posterUrl;
+    vid.addEventListener('error', pending, true);
+    const probeUrl = still ? posterUrl : (vid.dataset.src || '');
+    if (!probeUrl) { pending(); return; }
+    fetch(probeUrl, { method: 'HEAD' }).then(r => { if (!r.ok) pending(); }).catch(pending);
+  });
+}
+// A tile opens the long part at its own card (not counted as `expand`: that one answers "does anyone press
+// See everything Pro does").
+function proShowNew(key) {
+  const more = document.getElementById('proMore'), btn = document.getElementById('proMoreBtn');
+  if (more && more.hidden) {
+    more.hidden = false;
+    if (btn) { btn.setAttribute('aria-expanded', 'true'); btn.closest('.pro-more-open').hidden = true; }
+  }
+  const sel = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(key) : key;
+  const card = document.querySelector(`#proNewMore .pro-new-card[data-new="${sel}"]`);
+  const target = card || document.getElementById('proNewMore');
+  if (!target) return;
+  requestAnimationFrame(() => {
+    target.scrollIntoView({behavior: 'auto', block: 'start'});
+    target.classList.add('pro-perk-here');
+    setTimeout(() => target.classList.remove('pro-perk-here'), 2400);
+  });
+}
+function proBackToPlans() {
+  const plans = document.getElementById('proPlans');
+  if (plans) plans.scrollIntoView({behavior: 'auto', block: 'start'});
+}
+// The top bar's "I have a licence", the licence doors and a saved key that stopped: scroll to the row, focus the field.
+function proGoLicence(from = 'topbar') {
+  proLicenceFrom = from;
+  if (from === 'topbar') proUiEvent({where: 'pro_modal', action: 'licence'});
+  const sec = document.getElementById('proLicence'), inp = document.getElementById('proLicenceKey');
+  // Focus first: the one-Mac / 3-day line opens under the row on focus, so the scroll then shows all of it.
+  if (inp && !inp.closest('[hidden]')) inp.focus({preventScroll: true});
+  if (sec) sec.scrollIntoView({block: 'nearest'});
+}
+// A licence key pasted anywhere in the window (focus on the page, Cmd+V) goes into the field. Only a single
+// token that looks like a key (8 to 128 letters, digits, dashes, dots or underscores; not a link) is taken.
+const PRO_KEY_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{6,126}[A-Za-z0-9]$/;
+document.addEventListener('paste', e => {
+  const modal = document.getElementById('proModal');
+  if (!modal || modal.style.display === 'none') return;
+  const inp = document.getElementById('proLicenceKey');
+  if (!inp || inp.closest('[hidden]') || e.target === inp) return;
+  if (e.target && e.target.closest && e.target.closest('input, textarea, [contenteditable="true"]')) return;
+  const text = ((e.clipboardData && e.clipboardData.getData('text')) || '').trim();
+  if (!PRO_KEY_SHAPE.test(text) || !/\d/.test(text)) return;
+  e.preventDefault();
+  inp.value = text;
+  proGoLicence('paste');
+});
 // The PRO mark: one GET /pro/status at boot. Free is the default state of the page; nothing nags.
 async function proStatusRefresh() {
   let st = null;
@@ -1902,13 +2442,57 @@ async function proStatusRefresh() {
   // (Remote's components and renewal while the app is closed need it).
   if (btn) { btn.hidden = isMacApp(); btn.textContent = active ? T('settings.licence', 'Licence') : 'Pro'; }
   if (mark) { mark.hidden = !active; mark.textContent = active && st.label ? st.label : 'Pro'; }
+  globalThis.proRenewalNotice = (st && st.renewal_notice) || null;
   globalThis.proSpeedStatus = (st && st.ltx_speedup) || null;
   globalThis.proCrisperStatus = (st && st.crisper_detail) || null;
+  globalThis.proMingSpeedStatus = (st && st.ming_speed) || null;
+  proRenewalNoticeRender(globalThis.proRenewalNotice);
   proMarksApply();
   proSpeedRender();
   crisperRender();
   proDraftRender();
+  mingSpeedRender();
   return st;
+}
+
+function _safeRenewUrl(url) {
+  const fallback = typeof siteLink === 'function' ? siteLink('/zh/pricing/', 'upgrade', 'china-renew') : '/zh/pricing/';
+  const s = String(url || '').trim();
+  if (s.startsWith('https://whop.com/checkout/')) return s;
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'https:' && u.hostname === 'phosphene.video') {
+      return typeof siteLink === 'function' ? siteLink(u.pathname + u.search + u.hash, 'upgrade', 'china-renew') : s;
+    }
+  } catch (_) {}
+  return fallback;
+}
+
+function proRenewalNoticeRender(notice) {
+  const rn = notice && notice.plan === 'year_cny_wechat' && notice.expires_date ? notice : null;
+  const banner = document.getElementById('proRenewBanner');
+  const licBox = document.getElementById('proLicenceRenew');
+  const yourBox = document.getElementById('yourProRenew');
+  if (!rn) {
+    if (banner) banner.hidden = true;
+    if (licBox) licBox.hidden = true;
+    if (yourBox) yourBox.hidden = true;
+    return;
+  }
+  const url = _safeRenewUrl(rn.renew_url);
+  const dateStr = String(rn.expires_date || '');
+  const cta = T('settings.renew_with_wechat', 'Renew with WeChat');
+  const lead = rn.state === 'expired'
+    ? T('settings.your_year_of_pro_ended_on', 'Your year of Pro ended on {date}', {date: dateStr})
+    : T('settings.your_year_of_pro_ends_on', 'Your year of Pro ends on {date}', {date: dateStr});
+  if (banner) {
+    banner.href = url;
+    banner.textContent = `${lead} · ${cta}`;
+    banner.hidden = false;
+  }
+  const html = `${escapeHtml(lead)} · <a href="${escapeHtml(url)}" data-utm-campaign="upgrade" data-utm-content="china-renew" target="_blank" rel="noopener">${escapeHtml(cta)}</a>`;
+  if (licBox) { licBox.innerHTML = html; licBox.hidden = false; }
+  if (yourBox) { yourBox.innerHTML = html; yourBox.hidden = false; }
 }
 
 // ---- Crisper detail, in the composer tools (Pro ledger row ltx-crisper-detail) -------------------------------
@@ -1954,11 +2538,56 @@ function crisperRender() {
 function crisperChanged() {
   const box = document.getElementById('crisperToggle');
   if (!box) return;
-  if (!proIsOn()) { box.checked = false; openProModal(document.getElementById('crisperPill')); return; }
+  if (!proIsOn()) { box.checked = false; openProModal(document.getElementById('crisperPill'), 'feature_gate', null, 'chip.ltx-crisper-detail'); return; }
   try { localStorage.setItem(CRISPER_KEY, box.checked ? 'on' : 'off'); } catch (e) { /* not remembered */ }
   globalThis._crisperAsked = false;
   globalThis._crisperInstallError = '';
   crisperRender();
+}
+
+const MING_SPEED_KEY = 'phos_ming_pro_speed';
+function mingSpeedRender() {
+  const pill = document.getElementById('mingSpeedPill');
+  const box = document.getElementById('imgStudioMingProSpeed');
+  const link = document.getElementById('mingSpeedPricingLink');
+  if (!pill || !box) return;
+  const on = proIsOn();
+  const st = globalThis.proMingSpeedStatus || {};
+  if (!on) {
+    pill.hidden = false;
+    box.checked = false;
+    pill.title = proSpotText('ming-design-faster', false);
+    if (link) link.hidden = false;
+    return;
+  }
+  if (link) link.hidden = true;
+  if (st.offered === false) {
+    pill.hidden = true;
+    box.checked = false;
+    return;
+  }
+  pill.hidden = false;
+  let choice = 'on';
+  try { choice = localStorage.getItem(MING_SPEED_KEY) || 'on'; } catch (e) { /* keep on */ }
+  box.checked = choice !== 'off';
+  pill.title = st.reason === 'mac_too_small'
+    ? T('settings.ming_speed_mac_small', 'Faster Ming-Image needs a 24 GB Mac or more; this render uses normal speed.')
+    : T('settings.ming_speed_on_title', 'Faster Ming-Image: on for Standard (1 MP) and High (4 MP) text-to-image.');
+}
+function mingSpeedChanged() {
+  const box = document.getElementById('imgStudioMingProSpeed');
+  if (!box) return;
+  if (!proIsOn()) {
+    box.checked = false;
+    proUiEvent({where: 'ming_speed', action: 'get'});
+    const url = typeof siteLink === 'function'
+      ? siteLink('/pricing/', 'get-pro', 'ming-speed')
+      : 'https://phosphene.video/pricing/?utm_source=phosphene&utm_medium=app&utm_campaign=get-pro&utm_content=ming-speed';
+    window.open(url, '_blank', 'noopener');
+    return;
+  }
+  try { localStorage.setItem(MING_SPEED_KEY, box.checked ? 'on' : 'off'); } catch (e) { /* not remembered */ }
+  mingSpeedRender();
 }
 async function crisperPrepare() {
   // Read the reply: a refusal (low disk, Pro required) arrives here and nowhere else.
@@ -1987,6 +2616,7 @@ function proSpeedRender() {
   if (!pro) {                                   // Free: the line only
     sw.hidden = true; note.hidden = false; row.hidden = false;
     note.innerHTML = proNoteHtml(proSpotText('ltx-faster', false));
+    note.title = (note.textContent || '').trim();   // feedback 4: one tiny line, the rest on hover
     if (field) field.value = 'on';
     return;
   }
@@ -2053,6 +2683,7 @@ function proDraftRender() {
       + (st.ready ? '' : T('settings.first_use_downloads_gb_once', ' First use downloads {gb} GB once.', {gb: st.gb || 1.2}));
   }
   note.innerHTML = proNoteHtml(text);
+  note.title = (note.textContent || '').trim();
   note.hidden = false;
 }
 function proSpeedChanged() {
@@ -2066,14 +2697,18 @@ function proSpeedChanged() {
 // live in this Studio build. Not listed: rows the ledger calls "not available yet", test switches, prototypes,
 // anything going Free. AI fill has no ledger row yet; its words are the 5.0.16 release notes.
 // Display text only. Whether a feature runs is decided where it runs, from the signed licence.
+// The Pro window's last GET /pro/window answer (proWindowLoad); null until it opened once.
+let proWindowDoc = null;
 const PRO_FEATURES = [
   { id: 'ltx-crisper-detail', name: T('settings.crisper_detail', 'Crisper detail'),
     line: T('settings.crisper_detail_line', 'Noticeably finer detail on LTX-2.5 clips: skin, hair, fabric and backgrounds, in about the same render time (Quick, Balanced and Standard). Off by default; the take changes when it is on.'),
     short: T('settings.crisper_detail_short', 'noticeably finer detail on LTX-2.5 clips in about the same render time.'),
     where: T('settings.crisper_detail_where', 'The Crisper detail pill under the prompt, on LTX-2.5') },
   { id: 'ltx-faster', name: T('settings.faster_ltx_clips', 'Faster LTX clips'),
-    line: T('settings.ltx_2_5_clips_render', 'LTX-2.5 clips render with less waiting: about a quarter less on a 5-second clip and about a fifth less on a 10-second clip (Balanced; measured on an M4 Max 64 GB). On by default; switch it off for any render. Macs with 16 GB or more.'),
-    short: T('settings.about_a_quarter_less_waiting_2', 'about a quarter less waiting on LTX clips, on Macs with 16 GB or more.'),
+    // Its conditions come from pro_perks.json applies_when when the window has read it (proFeatureListHtml);
+    // this fallback states the code's own rule (pro_speedup.wanted, and _ltx_speedup_ask: Mac app only).
+    line: T('settings.ltx_faster_line_conditions', 'LTX-2.5 clips render with less waiting. On by default in the Mac app, for Balanced clips up to 10 seconds at 1024x576 or smaller, without characters, added styles, HDR, Inspire or a speed preset. Switch it off for any render.'),
+    short: T('settings.ltx_faster_short_conditions', 'less waiting on LTX-2.5 Balanced clips in the Mac app, up to 10 seconds at 1024x576, without characters or styles.'),
     where: T('settings.beside_quality_on_ltx_2', 'Beside Quality, on LTX-2.5 Balanced') },
   { id: 'ltx-fast-draft', name: T('settings.fast_draft_in_half_the_time', 'Fast draft in half the time'),
     line: T('settings.pick_fast_draft_on_the_speed_row', 'Pick Fast draft on the Speed row and an LTX-2.5 Balanced clip comes back in about half the time of a usual clip: a different take of the same scene, for trying ideas. Measured on a 5-second clip: 50 s instead of 98 s with a 16 GB memory limit, 76 s instead of 150 s on a 64 GB Mac. Macs with 16 GB or more.'),
@@ -2087,6 +2722,10 @@ const PRO_FEATURES = [
     line: T('settings.a_quicker_fast_mode_for', 'A quicker Fast mode for P-H3-Image: about 22 s for the next picture on a 64 GB M4 Max, at a smaller size. Free keeps its own 56 s default.'),
     short: T('settings.fast_makes_the_next_picture', 'Fast makes the next picture in about 22 s on a 64 GB M4 Max, at a smaller size. Free keeps its own 56 s default.'),
     where: T('settings.images_p_h3_image_version', 'Images, P-H3-Image, Version Fast') },
+  { id: 'ming-design-faster', name: T('settings.faster_ming_image', 'Faster Ming-Image 0.2 Design'),
+    line: T('settings.faster_ming_image_line', 'Ming-Image 0.2 Design renders faster on Pro with the same text accuracy: over twice as fast at Standard (1 MP), about 43 s instead of 96 s, and about 1.3x faster at High (4 MP), about 4 min 30 s instead of 5 min 45 s, on dense layouts on an M4 Max 64 GB. Macs with 24 GB or more.'),
+    short: T('settings.faster_ming_image_short', 'over twice as fast at Standard (1 MP) and about 1.3x faster at High (4 MP), with the same text accuracy, on Macs with 24 GB or more.'),
+    where: T('settings.faster_ming_image_where', 'Images, Ming-Image 0.2 Design, Standard (1 MP) or High (4 MP)') },
   { id: 'h3-references', name: T('settings.references_on_hailuo_h3', 'References on Hailuo H3'),
     line: T('settings.references_line', 'Build a new Hailuo H3 shot around up to 3 pictures of people, things or places: they keep their look in the scene your prompt describes. 5-second clips; a one-time download of about 43 GB. Macs with 32 GB or more.'),
     short: T('settings.references_short', 'the people, things and places in your pictures keep their look in the shot your prompt describes.'),
@@ -2127,7 +2766,7 @@ async function proAddonGetReady(feature, opener = null) {
   let st = null;
   try {
     const r = await fetch('/pro/addon/get-ready', { method: 'POST', cache: 'no-store' });
-    if (r.status === 402) { openProModal(opener); return null; }   // really Free: show what Pro is
+    if (r.status === 402) { openProModal(opener, 'feature_gate', null, 'refusal.addon'); return null; }   // really Free: show what Pro is
     st = await r.json().catch(() => null);
   } catch (_) { st = null; }
   const state = (st && st.state) || 'getting_ready';
@@ -2173,9 +2812,30 @@ function proMarksApply(root = document) {
       const sel = w[0] ? document.getElementById(w[0]) : null;
       el.hidden = !!(sel && sel.value !== w[1]);
     } else {
-      el.textContent = on ? 'Pro ✓' : 'Pro';
-      el.classList.toggle('pro-on', on);
-      el.title = text;
+      const rn = !on && globalThis.proRenewalNotice && globalThis.proRenewalNotice.state === 'expired' ? globalThis.proRenewalNotice : null;
+      if (rn) {
+        const url = _safeRenewUrl(rn.renew_url);
+        const cta = T('settings.renew_with_wechat', 'Renew with WeChat');
+        if (el.closest('button, label')) {
+          el.innerHTML = `<span class="pro-renew-inline" role="link" tabindex="0">${escapeHtml(cta)}</span>`;
+          const sp = el.querySelector('.pro-renew-inline');
+          if (sp) {
+            const openRenew = ev => { ev.preventDefault(); ev.stopPropagation(); window.open(url, '_blank', 'noopener,noreferrer'); };
+            sp.addEventListener('click', openRenew);
+            sp.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') openRenew(ev); });
+          }
+        } else {
+          el.innerHTML = `<a class="pro-renew-inline" href="${escapeHtml(url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${escapeHtml(cta)}</a>`;
+        }
+        el.classList.remove('pro-on');
+        el.classList.add('pro-renew-tag');
+        el.title = T('settings.your_year_of_pro_ended_on', 'Your year of Pro ended on {date}', {date: rn.expires_date || ''}) + ' · ' + cta;
+      } else {
+        el.textContent = on ? 'Pro ✓' : 'Pro';
+        el.classList.toggle('pro-on', on);
+        el.classList.remove('pro-renew-tag');
+        el.title = text;
+      }
     }
   });
 }
@@ -2184,10 +2844,32 @@ document.addEventListener('change', e => {
 });
 function proFeatureListHtml() {
   const on = proIsOn();
-  const item = f => `<li><p class="pro-feature-name">${escapeHtml(f.name)}${f.id ? `<span class="pro-tag${on ? ' pro-on' : ''}">${on ? 'Pro ✓' : 'Pro'}</span>` : ''}</p>`
-    + `<p class="pro-feature-line">${escapeHtml(f.line)}</p>`
+  const rn = !on && globalThis.proRenewalNotice && globalThis.proRenewalNotice.state === 'expired' ? globalThis.proRenewalNotice : null;
+  const tagHtml = () => {
+    if (rn) {
+      const url = _safeRenewUrl(rn.renew_url);
+      const cta = T('settings.renew_with_wechat', 'Renew with WeChat');
+      return `<span class="pro-tag pro-renew-tag"><a class="pro-renew-inline" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(cta)}</a></span>`;
+    }
+    return `<span class="pro-tag${on ? ' pro-on' : ''}">${on ? 'Pro ✓' : 'Pro'}</span>`;
+  };
+  // The LTX speed-up's line states exactly when it runs, from pro_perks.json (GET /pro/window ltx_applies_when).
+  const when = globalThis.proLtxAppliesWhen || '';
+  const lineOf = f => (f.id === 'ltx-faster' && when)
+    ? T('settings.ltx_faster_line_when', 'LTX-2.5 clips render with less waiting. On by default: {when} Switch it off for any render.', {when: when})
+    : f.line;
+  const item = f => `<li><p class="pro-feature-name">${escapeHtml(f.name)}${f.id ? tagHtml() : ''}</p>`
+    + `<p class="pro-feature-line">${escapeHtml(lineOf(f))}</p>`
     + (f.where ? `<p class="pro-feature-where">${T('settings.where', 'Where:')} <b>${escapeHtml(f.where)}</b></p>` : '') + '</li>';
-  return '<ul class="pro-feature-list">' + PRO_FEATURES.map(item).join('') + item(PRO_SUPPORT) + '</ul>';
+  // Released perks from pro_perks.json (GET /pro/window) that this list does not carry yet, with their conditions.
+  const known = new Set(PRO_FEATURES.map(f => f.id).concat(['ai-fill', 'ming-design-faster-high']));  // High is in Faster Ming-Image's own line
+  const extra = ((proWindowDoc && proWindowDoc.perks) || []).filter(p => p && p.id && !known.has(p.id)).map(p => {
+    const cond = [p.mac_app_only ? T('settings.pro_perk_mac_app_only', 'Mac app only.') : '',
+                  p.min_ram_gb ? T('settings.pro_perk_min_ram', 'Macs with {gb} GB or more.', {gb: p.min_ram_gb}) : '',
+                  p.applies_when || ''].filter(Boolean).join(' ');
+    return { id: p.id, name: p.name, line: (p.now || p.name) + (cond ? ' ' + cond : ''), where: p.where };
+  });
+  return '<ul class="pro-feature-list">' + PRO_FEATURES.concat(extra).map(item).join('') + item(PRO_SUPPORT) + '</ul>';
 }
 let proVersion = '';
 function proFeatureListRender() {
@@ -2206,8 +2888,82 @@ function proFeatureListRender() {
     : T('settings.a_pro_licence_turns_these', 'A Pro licence turns these on') + (ver ? T('settings.in_phosphene', ' in Phosphene ') + ver : '') + T('settings.everything_else_stays_free', '. Everything else stays free.');
   const buy = document.getElementById('yourProBuy');
   if (buy) buy.hidden = on;
-  ['yourProList', 'proFeatureList'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = proFeatureListHtml(); });
+  const yp = document.getElementById('yourProList'); if (yp) yp.innerHTML = proFeatureListHtml();
+  const pw = document.getElementById('proFeatureList'); if (pw) pw.innerHTML = proOnlyListHtml();
+  const pm = document.getElementById('proModal'); if (pw && pm && pm.style.display !== 'none') proMediaWatch();
 }
+// The Pro window's "Only in Pro" gallery (v3, Mr Bizarro 28 Nov 2026: "images illustrating the different things
+// free does not have"). What Free does not have at all, each with a clip or picture of our own output: References
+// (the talk show made from three pictures), voices in References, Re-voice, AI fill for Make it vertical, Crisper
+// detail (the same shot off and on). The speed-ups have their own cards above, picture-model perks stay on the
+// website's list and the iPhone app has its own card, so none of them repeats here. A released perk from
+// pro_perks.json that no list carries yet is still added (as text) with its conditions.
+// 5.0.96: Faster Ming-Image (both sizes) is a speed-up of a model Free has, so it stays out of 'What only Pro can do' (v5 as approved).
+const PRO_WINDOW_SKIP = new Set(['ltx-faster', 'ltx-fast-draft', 'h3-faster', 'h3-flex-turbo', 'ph3-image-fast-pro', 'ai-fill', 'remote', 'ming-design-faster', 'ming-design-faster-high']);
+const PRO_WINDOW_FIRST = { name: T('settings.new_features_first', 'New features first'), line: T('settings.new_features_first_line', 'New Pro features arrive in your updates as they are finished, at no extra cost.') };
+// Our own renders only (assets/pro/window and the What's new clips already in the Studio): small, lazy, muted.
+const PRO_WINDOW_MEDIA = {
+  'h3-references': { video: '/assets/pro/window/references.mp4', poster: '/assets/pro/window/references.webp', shape: 'square', sound: true,
+    cap: T('pro.media_references', 'Three pictures in, one Hailuo H3 scene out.') },
+  'h3-reference-voices': { video: '/assets/pro/window/voices.mp4', poster: '/assets/pro/window/voices.webp', sound: true,
+    cap: T('pro.media_voices', 'Two characters, each speaking in a saved voice.') },
+  'revoice': { video: '/assets/pro/window/revoice.mp4', poster: '/assets/pro/window/revoice.webp', sound: true,
+    cap: T('pro.media_revoice', 'A finished clip, its line in another voice.') },
+  'vertical-ai-fill': { video: '/assets/whats_new/vertical_ai.mp4', poster: '/assets/whats_new/vertical_ai.jpg', shape: 'tall',
+    cap: T('pro.media_vertical', 'A wide clip, painted to full height.') },
+  'ltx-crisper-detail': { img: '/assets/pro/window/crisper.webp', shape: 'wide',
+    cap: T('pro.media_crisper', 'The same LTX-2.5 shot: Free, then Pro with Crisper detail.') },
+};
+const PRO_WINDOW_ORDER = ['h3-references', 'vertical-ai-fill', 'h3-reference-voices', 'revoice', 'ltx-crisper-detail'];
+function proOnlyListHtml() {
+  const isPicture = id => /image/.test(id || '') || /^ph3-/.test(id || '');
+  const known = new Set(PRO_FEATURES.map(f => f.id));
+  const list = PRO_FEATURES.filter(f => !PRO_WINDOW_SKIP.has(f.id) && !isPicture(f.id)).map(f => ({ id: f.id, name: f.name, line: f.line }));
+  const extra = ((proWindowDoc && proWindowDoc.perks) || [])
+    .filter(p => p && p.id && !known.has(p.id) && !PRO_WINDOW_SKIP.has(p.id) && !isPicture(p.id) && p.kind !== 'speed-up')
+    .map(p => {
+      const cond = [p.mac_app_only ? T('settings.pro_perk_mac_app_only', 'Mac app only.') : '',
+                    p.min_ram_gb ? T('settings.pro_perk_min_ram', 'Macs with {gb} GB or more.', {gb: p.min_ram_gb}) : '',
+                    p.applies_when || ''].filter(Boolean).join(' ');
+      return { id: p.id, name: p.name, line: (p.now || p.name) + (cond ? ' ' + cond : '') };
+    });
+  const all = list.concat(extra);
+  const rank = f => { const i = PRO_WINDOW_ORDER.indexOf(f.id); return i < 0 ? 99 : i; };
+  const withMedia = all.filter(f => PRO_WINDOW_MEDIA[f.id]).sort((x, y) => rank(x) - rank(y));
+  const textOnly = all.filter(f => !PRO_WINDOW_MEDIA[f.id]).concat([PRO_WINDOW_FIRST, PRO_SUPPORT]);
+  const media = m => m.img
+    ? `<img src="${escapeHtml(m.img)}" alt="" loading="lazy" decoding="async">`
+    : `<video data-src="${escapeHtml(m.video)}" poster="${escapeHtml(m.poster)}" muted loop playsinline preload="none" aria-hidden="true"></video>`;
+  const tile = (f, i) => {
+    const m = PRO_WINDOW_MEDIA[f.id];
+    return `<li class="pro-tile${i === 0 ? ' pro-tile-lead' : ''}" data-perk="${escapeHtml(f.id)}" data-shape="${escapeHtml(m.shape || '')}">`
+      + `<figure class="pro-tile-media">${media(m)}`
+      + (m.sound ? `<button type="button" class="pro-tile-sound" aria-pressed="false">${escapeHtml(T('pro.media_sound_on', 'Sound on'))}</button>` : '')
+      + `<figcaption>${escapeHtml(m.cap)}</figcaption></figure>`
+      + `<div class="pro-tile-text"><p class="pro-feature-name">${escapeHtml(f.name)}</p><p class="pro-feature-line">${escapeHtml(f.line)}</p></div></li>`;
+  };
+  const item = f => `<li><p class="pro-feature-name">${escapeHtml(f.name)}</p><p class="pro-feature-line">${escapeHtml(f.line)}</p></li>`;
+  return '<ul class="pro-gallery">' + withMedia.map(tile).join('') + '</ul>'
+    + '<ul class="pro-feature-list pro-only-list">' + textOnly.map(item).join('') + '</ul>';
+}
+// A talking example's "Sound on": that clip plays with sound from the start; every other clip in the window stays muted.
+document.addEventListener('click', e => {
+  const b = e.target && e.target.closest ? e.target.closest('#proModal .pro-tile-sound') : null;
+  if (!b) return;
+  const vid = b.parentElement && b.parentElement.querySelector('video');
+  if (!vid) return;
+  const on = vid.muted;
+  document.querySelectorAll('#proModal .pro-tile-sound').forEach(o => {
+    const v = o.parentElement && o.parentElement.querySelector('video');
+    if (v && v !== vid) v.muted = true;
+    o.setAttribute('aria-pressed', 'false'); o.textContent = T('pro.media_sound_on', 'Sound on');
+  });
+  if (vid.dataset.src && !vid.getAttribute('src')) vid.src = vid.dataset.src;
+  vid.muted = !on;
+  if (on) { try { vid.currentTime = 0; } catch (_) {} vid.play().catch(() => {}); }
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.textContent = on ? T('pro.media_sound_off', 'Sound off') : T('pro.media_sound_on', 'Sound on');
+});
 function openYourPro(ev) {
   if (ev) { ev.preventDefault(); ev.stopPropagation(); }
   const modal = document.getElementById('yourProModal');
@@ -2230,6 +2986,13 @@ function proLicenceShow(doc) {
   if (!msg) msg = pro ? (via === 'app' ? T('settings.pro_is_on_through_the', 'Pro is on through the Phosphene Mac app on this Mac.') : T('settings.pro_is_on_for_this', 'Pro is on for this Mac.')) : T('settings.free_paste_the_licence_key', 'Free. Paste the licence key from your purchase email to turn Pro on.');
   st.textContent = msg;
   st.dataset.on = pro ? '1' : '';
+  // The short window's licence row asks "Already have a licence?" itself; the plain Free line is not repeated
+  // above it. An answer (a refused key, a stopped pass, Pro on) is always shown.
+  st.hidden = !pro && !lic.licensed && !(doc && doc.message) && !lic.note;
+  if (doc && (Object.prototype.hasOwnProperty.call(doc, 'renewal_notice') || Object.prototype.hasOwnProperty.call(lic, 'renewal_notice'))) {
+    globalThis.proRenewalNotice = doc.renewal_notice || lic.renewal_notice || null;
+    proRenewalNoticeRender(globalThis.proRenewalNotice);
+  }
   const own = !!lic.licensed;
   // The key box is hidden only when this Studio already holds its own working licence; borrowed Pro (the Mac app's pass) keeps it.
   document.getElementById('proLicenceForm').hidden = pro && own;
@@ -2237,7 +3000,8 @@ function proLicenceShow(doc) {
   document.getElementById('proLicenceActions').hidden = !own;
 }
 async function proLicenceLoad() {
-  try { const r = await fetch('/pro/licence', { cache: 'no-store' }); if (r.ok) { const l = await r.json(); proLicenceShow({ licence: l }); } } catch (_) {}
+  try { const r = await fetch('/pro/licence', { cache: 'no-store' }); if (r.ok) { const l = await r.json(); proLicenceShow({ licence: l }); return l; } } catch (_) {}
+  return null;
 }
 async function proLicencePost(path, body) {
   const go = document.getElementById('proLicenceGo'); if (go) go.disabled = true;
@@ -2248,32 +3012,330 @@ async function proLicencePost(path, body) {
     return d;
   } catch (_) { proLicenceShow({ message: T('settings.could_not_reach_the_studio', 'Could not reach the Studio.') }); } finally { if (go) go.disabled = false; }
 }
+// In the Mac app the app itself keeps the licence: the Studio's /pro/activate answers 404 there, so a key pasted
+// in this window used to do nothing visible (support ticket DFA97GWC, 30 Nov 2026: "I pasted it ... clicked turn
+// on pro. But... nothing happens"). Hand the key to the app's own Pro screen instead: copy it, open that screen,
+// and say so next to the box.
+async function proLicenceMacAppHandoff(inp, key) {
+  if (key) { try { await navigator.clipboard.writeText(key); } catch (_) {} }
+  inp.value = '';
+  let opened = false;
+  try { window.webkit.messageHandlers.phosphene.postMessage({ type: 'openPro' }); opened = true; } catch (_) { opened = false; }
+  proLicenceShow({ message: opened
+    ? T('settings.mac_app_licence_opened', 'The Phosphene Pro window just opened. Your key is copied; paste it there and click Turn on Pro.')
+    : T('settings.mac_app_licence_menu', 'Your key is copied. In the Mac app menu bar, choose Phosphene > Phosphene Pro… and paste it there.') });
+  const st = document.getElementById('proLicenceState'); if (st) { st.hidden = false; st.scrollIntoView({ block: 'nearest' }); }
+}
+// Mac app 5.0.99+: the app takes the key itself (NativeBridge "activatePro") and answers with phosProActivated({ok,
+// message}), so one click turns Pro on (owner, 30 Nov 2026: pasting the key here opened the app's Pro window and asked
+// for it again). An older app has no such message: it keeps the copy-and-open hand-off above.
+function proLicenceAppActivates() {
+  return Array.isArray(globalThis.__phosNativeCaps) && globalThis.__phosNativeCaps.includes('activatePro');
+}
+let proLicenceAppWait = null;
+function proLicenceAppActivate(inp, key) {
+  const go = document.getElementById('proLicenceGo'); if (go) go.disabled = true;
+  clearTimeout(proLicenceAppWait);
+  proLicenceAppWait = setTimeout(() => { if (go) go.disabled = false; }, 90000);
+  try { window.webkit.messageHandlers.phosphene.postMessage({ type: 'activatePro', key: key }); }
+  catch (_) { clearTimeout(proLicenceAppWait); if (go) go.disabled = false; return proLicenceMacAppHandoff(inp, key); }
+}
+globalThis.phosProActivated = async function (r) {
+  clearTimeout(proLicenceAppWait);
+  const go = document.getElementById('proLicenceGo'); if (go) go.disabled = false;
+  const inp = document.getElementById('proLicenceKey');
+  if (r && r.ok) {
+    if (inp) inp.value = '';
+    proUiEvent({where: 'pro_modal', action: 'activated', from: proLicenceFrom});
+    proLicenceShow({ active: true, licence: { pro: true, via: 'app' } });
+    try { await proStatusRefresh(); } catch (_) {}
+  } else {
+    proLicenceShow({ message: (r && r.message) || T('settings.free_paste_the_licence_key', 'Free. Paste the licence key from your purchase email to turn Pro on.') });
+  }
+  const st = document.getElementById('proLicenceState'); if (st) { st.hidden = false; st.scrollIntoView({ block: 'nearest' }); }
+};
 async function proLicenceActivate(ev) {
   ev.preventDefault();
-  const inp = document.getElementById('proLicenceKey'); const key = inp.value.trim(); if (!key) return;
+  const inp = document.getElementById('proLicenceKey'); const key = inp.value.trim();
+  if (!key) return;
+  if (typeof isMacApp === 'function' && isMacApp()) {
+    proUiEvent({where: 'pro_modal', action: 'key'});
+    return proLicenceAppActivates() ? proLicenceAppActivate(inp, key) : proLicenceMacAppHandoff(inp, key);
+  }
   proUiEvent({where: 'pro_modal', action: 'key'});
   const d = await proLicencePost('/pro/activate', 'key=' + encodeURIComponent(key));
-  if (d && d.ok) inp.value = '';
+  const st = document.getElementById('proLicenceState'); if (st && !st.hidden) st.scrollIntoView({ block: 'nearest' });
+  if (d && d.ok) {
+    inp.value = '';
+    // Which way the key came in (fixed words only, never the key): row, topbar, entry or paste.
+    proUiEvent({where: 'pro_modal', action: 'activated', from: proLicenceFrom});
+  }
 }
 const proLicenceRefresh = () => proLicencePost('/pro/refresh');
 const proLicenceDeactivate = () => proLicencePost('/pro/deactivate');
-// What Pro does on THIS Mac, in the Pro ledger's memory floors: LTX faster from 16 GB, H3 video faster from 36 GB
-// (the Mac app's H3 lane; Faster Flex Turbo on a Pinokio install), AI fill from 48 GB. Unknown memory: no line.
-function proThisMacRender() {
-  const el = document.getElementById('proThisMac');
-  if (!el) return;
-  const gb = Math.round(Number((typeof BOOT !== 'undefined' && BOOT.tier && BOOT.tier.ram_gb) || 0));
-  if (!gb) { el.hidden = true; return; }
-  const got = [];
-  if (gb >= 16) got.push(T('pro.this_mac_ltx', 'faster LTX video'));
-  if (gb >= 36) got.push(isMacApp() ? T('pro.this_mac_h3', 'a third less waiting on Hailuo H3 video') : T('pro.this_mac_flex_turbo', 'Faster Flex Turbo for Hailuo H3'));
-  if (gb >= 48) got.push(T('pro.this_mac_fill', 'AI fill for Make it vertical'));
-  const head = `<b>${T('pro.this_mac_head', 'On this Mac ({gb} GB)', {gb: gb})}</b> `;
-  el.innerHTML = got.length
-    ? head + T('pro.this_mac_gives', 'Pro gives you {perks}, plus the iPhone Remote, new features first and priority support.', {perks: got.join(T('pro.this_mac_join', ', '))})
-    : head + T('pro.this_mac_support_only', 'Pro is mostly support today: the iPhone Remote, new features first and priority support. The speed-ups need 16 GB or more for now.');
-  el.hidden = false;
+// ---- The Pro window's selling half (28 Nov 2026), filled from GET /pro/window -----------------------------
+// Every number comes from a file the server read (pro_speed.py: phosphene.video/data/pro-speed.json for the
+// times, /stats.json for renders, the star card's count); the page only formats it. A number that cannot be
+// read stays hidden; nothing falls back to a typed figure.
+const proCny = () => ((typeof BOOT !== 'undefined' && BOOT.i18n && BOOT.i18n.lang) || '') === 'zh-Hans'
+  && !!(proWindowDoc && (proWindowDoc.plans || []).includes('founding_cny'));
+function proFmtNum(n) { return Math.floor(Number(n)).toLocaleString('en-US'); }
+function proFmtTime(sec) {
+  const s = Math.round(Number(sec) || 0);
+  const m = Math.floor(s / 60), r = s % 60;
+  if (m <= 0) return T('pro.time_s', '{s} s', {s: r});
+  return r ? T('pro.time_m_s', '{m} min {s} s', {m: m, s: r}) : T('pro.time_m', '{m} min', {m: m});
 }
+function proProofRender(proof) {
+  const box = document.getElementById('proProof');
+  if (!box) return;
+  const set = (key, text) => {
+    const row = box.querySelector(`[data-proof="${key}"]`);
+    if (!row) return;
+    row.hidden = !text;
+    if (text) row.querySelector('dd').textContent = text;
+  };
+  const p = proof || {};
+  set('renders', p.renders > 0 ? proFmtNum(p.renders) : '');
+  // Rounded down to the hundred with a "+", like the pricing page; under 100 it is not shown.
+  const macs = Math.floor((Number(p.macs) || 0) / 100) * 100;
+  set('macs', macs > 0 ? proFmtNum(macs) + '+' : '');
+  set('stars', p.stars > 0 ? proFmtNum(p.stars) : '');
+}
+// ---- The value half (v2, 28 Nov 2026): LTX faster, Hailuo H3 faster, coming next, only in Pro, the iPhone app.
+// Times are pro_perks.json's measured pairs (GET /pro/window value). "On your Mac" lines come only from
+// pro-speed.json rows the server kept for this chip, memory and install (pro_speed.rows_for_mac), with the asterisk.
+function proBarsHtml(free_s, pro_s, star = false) {
+  const pct = Math.max(4, Math.min(100, Math.round(100 * pro_s / free_s)));
+  return `<div class="pro-ym-bars">`
+    + `<span class="pro-ym-label">${T('pro.free', 'Free')}</span><span class="pro-race-bar"><i style="width:100%"></i></span><span class="pro-ym-time">${escapeHtml(proFmtTime(free_s))}</span>`
+    + `<span class="pro-ym-label pro-ym-pro">Pro${star ? '*' : ''}</span><span class="pro-race-bar pro-ym-probar"><i style="width:${pct}%"></i></span><span class="pro-ym-time pro-ym-pro">${escapeHtml(proFmtTime(pro_s))}</span>`
+    + `</div>`;
+}
+function proMacLineHtml(row, mac) {
+  if (!row || !(row.free_s > row.pro_s && row.pro_s > 0)) return '';
+  const kind = row.kind === 'measured' ? T('pro.kind_measured', 'measured') : T('pro.kind_estimate', 'estimate');
+  return `<p class="pro-vmac" data-kind="${escapeHtml(row.kind || '')}"><b>${escapeHtml(T('pro.v2_on_your_mac', 'On your Mac ({chip}, {gb} GB):', {chip: mac.chip, gb: mac.ram_gb}))}</b> `
+    + escapeHtml(T('pro.v2_mac_pair', 'Free {free}, Pro* {pro}', {free: proFmtTime(row.free_s), pro: proFmtTime(row.pro_s)}))
+    + ` <span class="pro-ym-kind">${escapeHtml(kind)}</span>`
+    + (typeof proWindowDoc !== 'undefined' && proWindowDoc && proWindowDoc.sample ? ' <span class="pro-ym-kind pro-sample" translate="no">SAMPLE</span>' : '') + `</p>`;
+}
+function proPairHtml(it, macRow, mac, tag) {
+  return `<div class="pro-vpair" data-perk="${escapeHtml(it.id)}">`
+    + '<p class="pro-ym-name">' + escapeHtml(it.name) + (tag ? '<span class="pro-ym-kind pro-vtag">' + escapeHtml(tag) + '</span>' : '') + '</p>'
+    + proBarsHtml(it.free_s, it.pro_s) + proMacLineHtml(macRow, mac) + `</div>`;
+}
+function proCondText(items) {
+  const app = items.length && items.every(i => i.mac_app_only);
+  const gb = Math.max(0, ...items.map(i => Number(i.min_ram_gb) || 0));
+  if (app && gb) return T('pro.v2_cond_app_gb', 'In the Mac app, on Macs with {gb} GB or more.', {gb: gb});
+  if (app) return T('pro.v2_cond_app', 'In the Mac app.');
+  if (gb) return T('pro.v2_cond_gb', 'On Macs with {gb} GB or more.', {gb: gb});
+  return '';
+}
+function proValueRender(doc) {
+  const d = doc || {};
+  const v = d.value || {};
+  const mac = d.mac || {};
+  const macRows = {};
+  if (mac.chip && mac.ram_gb) (d.rows || []).forEach(r => { if (r && r.perk) macRows[r.perk] = r; });
+  const pinokioNote = items => (mac.install === 'pinokio' && items.some(i => i.mac_app_only))
+    ? ' ' + T('pro.v2_pinokio_hint', 'You are using Phosphene in Pinokio: this speed-up runs in the Phosphene Mac app.') : '';
+  let shownMac = false;
+  const group = (box, items, tagOf) => {
+    const ok = (items || []).filter(i => i && i.free_s > i.pro_s && i.pro_s > 0);
+    const el = document.getElementById(box);
+    if (!el) return ok;
+    el.hidden = !ok.length;
+    const pairs = el.querySelector('.pro-vpairs');
+    if (pairs) pairs.innerHTML = ok.map(i => { if (macRows[i.id]) shownMac = true; return proPairHtml(i, macRows[i.id], mac, tagOf(i)); }).join('');
+    return ok;
+  };
+  // (a) LTX: Faster LTX clips (on by default) and Fast draft.
+  const ltx = group('proValueLtx', v.ltx, i => i.id === 'ltx-faster' ? T('pro.v2_on_by_default', 'on by default') : '');
+  const ltxNote = document.getElementById('proValueLtxNote');
+  if (ltxNote && ltx.length) {
+    const machine = ltx[0].machine || '';
+    const when = globalThis.proLtxAppliesWhen || (ltx.find(i => i.applies_when) || {}).applies_when
+      || T('pro.v2_ltx_when', 'Faster LTX clips run on Balanced clips up to 10 seconds at 1024x576 or smaller, without characters, added styles, HDR, Inspire or a speed preset. Fast draft makes a different take of the same scene, for trying ideas.');
+    ltxNote.textContent = T('pro.v2_measured_same', 'Measured on {machine}, same clip and seed.', {machine: machine})
+      + ' ' + proCondText(ltx) + ' ' + when + pinokioNote(ltx);
+  }
+  // (b) Hailuo H3: the measured race.
+  const h3 = group('proValueH3', v.h3, i => {
+    const pct = Math.round(100 * (1 - i.pro_s / i.free_s));
+    return T('pro.race_less_short', '{pct}% less waiting', {pct: pct});
+  });
+  const h3Note = document.getElementById('proValueH3Note');
+  if (h3Note && h3.length) {
+    h3Note.textContent = T('pro.v2_measured_prompt', 'Measured on {machine}, same prompt and seed.', {machine: h3[0].machine || ''})
+      + ' ' + T('pro.v2_h3_clip', '5-second picture-to-video clips.') + ' ' + proCondText(h3)
+      + ' ' + T('pro.v2_h3_longer', 'Longer Hailuo H3 clips run at Free speed for now.') + pinokioNote(h3);
+  }
+  // (b2) Hailuo H3's two Pro drafts (owner, 28 Nov 2026: "you should have both options"), side by side, each with
+  // its own status from pro_perks.json: "in Pro now" only when released in this Studio, otherwise "coming".
+  const drafts = (v.h3_drafts || []).filter(i => i && i.name);
+  const dBox = document.getElementById('proH3Drafts');
+  if (dBox) {
+    dBox.hidden = !drafts.length;
+    if (!drafts.length && h3.length === 0) document.getElementById('proValueH3').hidden = true;
+    if (drafts.length) document.getElementById('proValueH3').hidden = false;
+    document.getElementById('proH3DraftList').innerHTML = drafts.map(i => {
+      const time = i.pro_s > 0 ? proFmtTime(i.pro_s) : '';
+      const vs = i.free_s > i.pro_s && i.pro_s > 0 ? T('pro.v3_draft_instead', 'instead of {free} for today\'s draft', {free: proFmtTime(i.free_s)}) : '';
+      const tag = i.released ? T('pro.v3_in_pro_now', 'in Pro now') : T('pro.v2_coming', 'coming');
+      return `<li class="pro-draft" data-perk="${escapeHtml(i.id)}" data-released="${i.released ? '1' : ''}">`
+        + `<p class="pro-ym-name">${escapeHtml(i.name)}<span class="pro-ym-kind ${i.released ? 'pro-vtag' : 'pro-vtag-next'}">${escapeHtml(tag)}</span></p>`
+        + (time ? `<p class="pro-draft-time"><b>${escapeHtml(time)}</b> <span>${escapeHtml(T('pro.v3_draft_per_clip', 'for a 5-second draft'))}</span></p>` : '')
+        + (vs ? `<p class="pro-vline">${escapeHtml(vs)}</p>` : '')
+        + (proCondText([i]) ? `<p class="pro-vline">${escapeHtml(proCondText([i]))}</p>` : '')
+        + `</li>`;
+    }).join('');
+    const dNote = document.getElementById('proH3DraftNote');
+    const machine = (drafts.find(i => i.machine) || {}).machine || '';
+    const anyComing = drafts.some(i => !i.released);
+    if (dNote) {
+      dNote.hidden = !drafts.length;
+      dNote.textContent = (machine ? T('pro.v3_drafts_measured', 'Times from our own tests on {machine}.', {machine: machine}) + ' ' : '')
+        + (anyComing ? T('pro.v3_drafts_coming', 'A draft marked coming is not in this version yet; it arrives in an update, included in Pro.') : '');
+    }
+  }
+  const foot = document.getElementById('proYourMacFoot');
+  if (foot) {
+    const shown = (d.rows || []).filter(r => [...ltx, ...h3].some(i => i.id === r.perk));
+    const macs = shown.filter(r => r.kind === 'estimate' && r.macs > 0).map(r => r.macs);
+    foot.textContent = macs.length
+      ? T('pro.asterisk', '* Based on real renders from {macs} Macs like yours and our measured Pro speed-up. Your times can differ with settings, clip length, other apps and memory pressure.', {macs: proFmtNum(Math.min(...macs))})
+      : T('pro.asterisk_measured', '* Measured Pro speed-up on a Mac like yours. Your times can differ with settings, clip length, other apps and memory pressure.');
+    foot.hidden = !shownMac;
+  }
+  // (c) Coming next in Pro: never shown as shipped.
+  const next = (v.coming || []).filter(i => i && i.name);
+  const nextBox = document.getElementById('proValueNext');
+  if (nextBox) {
+    nextBox.hidden = !next.length;
+    document.getElementById('proValueNextList').innerHTML = next.map(i => {
+      const pair = i.free_s > i.pro_s && i.pro_s > 0
+        ? T('pro.v2_next_pair', 'about {pro} instead of {free}', {pro: proFmtTime(i.pro_s), free: proFmtTime(i.free_s)}) : '';
+      const cond = proCondText([i]);
+      return `<li data-perk="${escapeHtml(i.id)}"><p class="pro-ym-name">${escapeHtml(i.name)}<span class="pro-ym-kind pro-vtag-next">${escapeHtml(T('pro.v2_coming', 'coming'))}</span></p>`
+        + `<p class="pro-vline">${escapeHtml([pair, cond].filter(Boolean).join('. '))}</p></li>`;
+    }).join('');
+  }
+}
+function proCnyApply() {
+  const cny = proCny();
+  document.querySelectorAll('#proModal .pro-cny-only').forEach(el => { el.hidden = !cny; });
+  document.querySelectorAll('#proModal .pro-usd-only').forEach(el => { el.hidden = cny; });
+  const plans = document.getElementById('proPlans');
+  if (plans) plans.classList.toggle('pro-plans-4', cny);
+}
+async function proWindowLoad() {
+  const lang = (typeof BOOT !== 'undefined' && BOOT.i18n && BOOT.i18n.lang) || '';
+  try {
+    const r = await fetch('/pro/window?lang=' + encodeURIComponent(lang), { cache: 'no-store' });
+    proWindowDoc = r.ok ? await r.json() : null;
+  } catch (_) { proWindowDoc = null; }
+  const d = proWindowDoc || {};
+  proProofRender(d.proof);
+  if (d.ltx_applies_when) globalThis.proLtxAppliesWhen = d.ltx_applies_when;
+  proValueRender(d);
+  proCnyApply();
+  proFeatureListRender();
+}
+// Opened from a Founding door (opener data-pro-plan="founding", or the plan named): the Founding card glows.
+function proFoundingRing(on) {
+  const card = document.getElementById('proPlanFounding');
+  if (card) card.classList.toggle('pro-plan-ring', !!on);
+}
+// A plan button carries its own Whop checkout link (BOOT.pro_checkout, the site's list in pro_checkout.json), so
+// hovering it shows whop.com and nothing in the window ever sends a plan press to the pricing page (owner,
+// 28 Nov 2026). Set when the window opens; a plan with no checkout link keeps href="#" and is never shown as one.
+function proCheckoutUrl(plan) {
+  const urls = (typeof BOOT !== 'undefined' && BOOT.pro_checkout) || {};
+  const u = urls[plan];
+  if (typeof u !== 'string' || !u.startsWith('https://whop.com/checkout/')) return '';
+  if (typeof _settingsCache !== 'undefined' && _settingsCache && _settingsCache.settings
+      && _settingsCache.settings.analytics_enabled === false) return u;
+  const base = (typeof BOOT !== 'undefined' && BOOT.site_utm) || {};
+  if (!base.source || !base.medium) return u;
+  try {
+    const out = new URL(u);
+    out.searchParams.set('utm_source', base.source);
+    out.searchParams.set('utm_medium', base.medium);
+    out.searchParams.set('utm_campaign', 'get-pro');
+    out.searchParams.set('utm_content', 'pro-modal');
+    return out.toString();
+  } catch (_) {
+    return u;
+  }
+}
+function proCheckoutHrefs() {
+  document.querySelectorAll('#proModal a[data-checkout-plan]').forEach(a => {
+    const u = proCheckoutUrl(a.dataset.checkoutPlan);
+    if (u) a.setAttribute('href', u);
+  });
+}
+// A plan button: the Studio opens that plan's Whop checkout immediately (POST /pro/checkout opens with the
+// Mac's own `open` first and mints the checkout note in the background so tracking never blocks checkout).
+// A hard deadline (<= 1.5 s) guarantees that even if the Studio route stalls or errors, the button's own
+// whop.com href opens and data-busy always clears. Middle-click and Cmd/Ctrl/Shift/Alt-click behave like a
+// normal link (the anchor href already carries the tagged whop.com URL).
+const PRO_CHECKOUT_DEADLINE_MS = 1200;
+async function onProCheckoutPress(e) {
+  const a = e.target && e.target.closest ? e.target.closest('#proModal a[data-checkout-plan]') : null;
+  if (!a) return;
+  if ((typeof e.button === 'number' && e.button > 0) || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+    const u = proCheckoutUrl(a.dataset.checkoutPlan);
+    if (u) a.setAttribute('href', u);
+    return;
+  }
+  e.preventDefault();
+  if (a.dataset.busy === '1') return;
+  a.dataset.busy = '1';
+  const plan = a.dataset.checkoutPlan;
+  const fallbackHref = proCheckoutUrl(plan);
+  let done = false;
+  let timedOut = false;
+  let timer = null;
+  const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+  try {
+    const req = fetch('/pro/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'plan=' + encodeURIComponent(plan) + '&door=' + encodeURIComponent(proDoor),
+      signal: ctrl ? ctrl.signal : undefined,
+    }).then(r => (r && r.ok ? r.json().catch(() => null) : null)).catch(() => null);
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { if (ctrl) ctrl.abort(); } catch (_) {}
+        resolve(null);
+      }, PRO_CHECKOUT_DEADLINE_MS);
+    });
+    const d = await Promise.race([req, deadline]);
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (d && d.ok && d.url) {
+      if (!d.opened) window.open(d.url, '_blank', 'noopener');
+      done = true;
+    }
+  } catch (_) {
+  } finally {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (!done && fallbackHref) {
+      try { window.open(fallbackHref, '_blank', 'noopener'); done = true; } catch (_) {}
+    }
+    if (typeof phosToast === 'function') phosToast(done
+      ? T('pro.opening_checkout', 'Opening the secure Whop checkout in your browser…')
+      : T('pro.checkout_unavailable', 'The checkout could not open. Check your internet connection, then try again.'), done ? {} : { kind: 'danger' });
+    if (timedOut) {
+      a.dataset.busy = '';
+    } else {
+      setTimeout(() => { a.dataset.busy = ''; }, PRO_CHECKOUT_DEADLINE_MS);
+    }
+  }
+}
+document.addEventListener('click', onProCheckoutPress, true);
 // Restore Pro (a mailto) and the key form: only that the button was used is counted, never the key.
 document.addEventListener('click', e => {
   const a = e.target && e.target.closest ? e.target.closest('#proModal [data-pro-action="restore"]') : null;
@@ -2284,7 +3346,8 @@ function closeProModal() {
   if (modal.style.display === 'none') return;
   proUiEvent({where: 'pro_modal', action: 'close'});
   modal.style.display = 'none';
-  const vid = document.getElementById('proCompareVideo'); if (vid) vid.pause();
+  modal.querySelectorAll('video').forEach(vid => vid.pause());
+  if (proMediaObserver) { proMediaObserver.disconnect(); proMediaObserver = null; }
   if (proReturnFocus && proReturnFocus.isConnected) proReturnFocus.focus();
 }
 
@@ -2294,13 +3357,14 @@ function closeProModal() {
 // file is copied to the chosen folder and checked; an unplugged drive only
 // means files wait on this Mac until it is back.
 function outputsFolderSentence(d) {
+  const iso = p => p ? `\u2066${p}\u2069` : '';
   if (!d || !d.path) {
-    return T('settings.outputs_default_folder', 'Saving to the default folder: {path}', {path: d && d.default_path || ''});
+    return T('settings.outputs_default_folder', 'Saving to the default folder: {path}', {path: iso(d && d.default_path || '')});
   }
   if (!d.reachable) {
-    return T('settings.outputs_not_connected', '{folder} is not connected. New videos and pictures stay on this Mac and are copied there when it is back.', {folder: d.path});
+    return T('settings.outputs_not_connected', '{folder} is not connected. New videos and pictures stay on this Mac and are copied there when it is back.', {folder: iso(d.path)});
   }
-  let line = T('settings.outputs_saving_to', 'Saving new videos and pictures to {folder}', {folder: d.path});
+  let line = T('settings.outputs_saving_to', 'Saving new videos and pictures to {folder}', {folder: iso(d.path)});
   if (d.waiting > 0) line += ' ' + TP('settings.outputs_waiting', d.waiting, {one: '({count} file is waiting to be copied.)', other: '({count} files are waiting to be copied.)'});
   return line;
 }
@@ -2352,19 +3416,86 @@ async function resetOutputsFolder() {
   } catch (e) { st.textContent = e.message || String(e); }
 }
 
+// The 41 GB full-precision H3 copy (smaller installs, 17 Nov 2026). One row,
+// one button: "Free 41 GB" while the server says it is removable, "Download
+// again" once it is gone (only needed for Full (bf16)). The server decides
+// every condition (h3_source_retire_status); this only draws it.
+function renderH3SourceRow() {
+  const row = document.getElementById('settingsH3SourceRow');
+  const text = document.getElementById('settingsH3SourceText');
+  const btn = document.getElementById('settingsH3SourceBtn');
+  if (!row || !text || !btn) return;
+  const h3s = (LAST_STATUS && LAST_STATUS.h3) || {};
+  const r = h3s.source_retire || null;
+  row.hidden = true;
+  if (!h3s.available || !r) return;
+  const dl = r.download || {};
+  if (r.state === 'running' || dl.state === 'running') {
+    row.hidden = false;
+    btn.hidden = true;
+    text.textContent = r.state === 'running'
+      ? T('settings.h3_source_freeing', 'Checking the Compact engine, then freeing the space…')
+      : T('settings.h3_source_downloading_size', 'Downloading the full-precision copy ({gb} GB)…', {gb: Math.round(Number(r.source_bytes || r.bytes || 0) / 1e9) || '…'});
+    return;
+  }
+  btn.hidden = false;
+  if (r.available) {
+    const gb = Math.round((r.bytes || 0) / 1e9);
+    row.hidden = false;
+    text.textContent = T('settings.h3_source_kept', 'The {gb} GB full-precision copy is only used by Full (bf16). Removing it does not change Compact videos.', {gb});
+    btn.textContent = T('settings.h3_source_free_btn', 'Free {gb} GB', {gb});
+    btn.onclick = () => h3SourceRetire();
+  } else if (r.reason === 'retired' || r.reason === 'no_source') {
+    const gb = Math.round((r.source_bytes || 0) / 1e9);
+    row.hidden = false;
+    text.textContent = T('settings.h3_source_gone', 'The full-precision copy is not on this Mac. Full (bf16) needs it: {gb} GB download.', {gb});
+    btn.textContent = T('settings.h3_source_download_btn', 'Download it');
+    btn.onclick = () => h3SourceDownload();
+  }
+}
+
+async function h3SourceRetire() {
+  try {
+    const r = await fetch('/h3/source/retire', { method: 'POST', body: new URLSearchParams({}) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'refused');
+  } catch (e) {
+    const t = document.getElementById('settingsH3SourceText');
+    if (t) t.textContent = String(e.message || e);
+  }
+}
+
+async function h3SourceDownload() {
+  if (typeof openLicence === 'function') {
+    const ok = await openLicence('h3', { force: false });
+    if (!ok) return;
+  }
+  try {
+    const r = await fetch('/h3/source/download', { method: 'POST', body: new URLSearchParams({}) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'refused');
+  } catch (e) {
+    const t = document.getElementById('settingsH3SourceText');
+    if (t) t.textContent = String(e.message || e);
+  }
+}
+
 Object.assign(globalThis, {
+  renderH3SourceRow, h3SourceRetire, h3SourceDownload,
   proSpeedRender,
   refreshOutputsFolder, setOutputsFolder, pickOutputsFolder, resetOutputsFolder, outputsFolderSentence, proSpeedChanged, proDraftRender,
-  crisperRender, crisperChanged, crisperPrepare,
+  crisperRender, crisperChanged, crisperPrepare, mingSpeedRender, mingSpeedChanged,
   downloadFirstVideo,
   openProModal, closeProModal, proStatusRefresh, proAddonText, proAddonGetReady,
   openYourPro, closeYourPro, proMarksApply, proSpotText, proNoteHtml,
-  proLicenceActivate, proLicenceRefresh, proLicenceDeactivate,
+  proLicenceActivate, proLicenceRefresh, proLicenceDeactivate, proExpand, proShowPerk, proShowNew, proBackToPlans, proGoLicence,
   pushSubscription, pushToggle, pushTest,
   appearanceGet, applyAppearance, setAppearance,
   renderNotifyState, toggleNotify, askNotifyPermission,
+  renderAutomaticUpdates, settingsAutomaticUpdatesChange, settingsUpdateNow, settingsUpdatesWhatsNew,
+  renderEarlierVersions, openEarlierVersions, renderRolledBackLine, settingsUseVersion, settingsBackToLatest,
   updateModelsCard, dismissModelsCard, applyTierGates, openTierModal,
-  closeTierModal, openBugModal, closeBugModal, submitBugReport, copyBugDiagnostics, emailBugDiagnostics, bugWhatInput,
+  closeTierModal, openBugModal, closeBugModal, submitBugReport, toggleBugDiagView, bugDiagCheckChanged, supportScreen, copyBugDiagnostics, emailBugDiagnostics, bugWhatInput,
   openSettingsModal, renderModelsDriveRows, renderGroupDirty, undoRenderSettings, settingsProOpen,
   openMacAppSettings, renderSettingsPro, modelsDriveView, toggleAnalytics, saveAnalyticsKey, clearAnalyticsKey,
   toggleSpicyMode, onTokenInput, toggleTokenVisibility, testToken,
@@ -2383,3 +3514,5 @@ async function downloadFirstVideo() {
     poll();
   } catch (e) { phosToast(e.message || String(e), {kind: 'danger'}); }
 }
+
+// The first-run chooser and Manage models live in webapp/js/models.js (the Models page).

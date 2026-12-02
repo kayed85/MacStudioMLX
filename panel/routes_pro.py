@@ -26,14 +26,19 @@ def get_pro_status(h, parsed) -> None:
     doc["ltx_speedup"] = P.ltx_speedup_status()
     # Crisper detail (Pro ledger row ltx-crisper-detail): offered / downloaded / downloading, and why not.
     doc["crisper_detail"] = P.crisper_detail_status()
+    # Ming-Image Faster (Pro): offered / available on this Mac, and why not (no "how").
+    doc["ming_speed"] = P.ming_pro_speed_status()
     # Whether the Pro add-on is here for the options that ask it (pro_addon_state): "free" only without a
     # licence. A member's option that waits for it shows "getting Pro ready", never the buy window.
     doc["addon"] = P.pro_addon_state()
     # Pinokio only: whether this Studio can take a licence key itself (the Mac app has its own door).
     doc["licence_here"] = not P._dist.is_mac_app()
+    import pro_licence
     if doc["licence_here"]:
-        import pro_licence
         doc["own_licence"] = pro_licence.load() is not None
+    rn = pro_licence.renewal_notice()
+    if rn:
+        doc["renewal_notice"] = rn
     h._json(doc)
 
 
@@ -155,3 +160,47 @@ def post_pro_addon_get_ready(h, path, qs, ctype) -> None:
     Free gets 402 (the page shows what Pro is); a member always gets the add-on's state."""
     st = P.pro_addon_get_ready()
     h._json(st, 402 if st.get("state") == "free" else 200)
+
+
+# The Pro window (28 Nov 2026): this Mac's Free -> Pro times, the proof row and which plans it sells.
+@get("/pro/window")
+def get_pro_window(h, parsed) -> None:
+    from urllib.parse import parse_qs
+    lang = (parse_qs(parsed.query).get("lang") or [""])[0][:12] or None
+    h._json(P.pro_window_payload(lang))
+
+
+# A plan button in the Pro window opens the Whop checkout straight away (owner, 28 Nov 2026: someone who
+# pressed a plan has chosen; a second choice on the pricing page lost them). The Studio opens it with the
+# Mac's own `open`, as /external/open does, so it works the same in the Mac app and in Pinokio's window.
+@post("/pro/checkout")
+def post_pro_checkout(h, path, qs, ctype) -> None:
+    _rb = h._read_form_body()
+    if _rb is None:
+        return
+    _body, form = _rb
+    plan = (form.get("plan", [""])[0] or "").strip()
+    if plan not in P.PRO_CHECKOUT_PLANS:
+        h._json({"ok": False, "error": "unknown plan"}, 400)
+        return
+    door = P.pro_door_ok((form.get("door", [""])[0] or "").strip())
+    url = P.pro_checkout_tagged_url(plan, door=door)
+    if not url:
+        h._json({"ok": False, "error": "no checkout for this plan"}, 404)
+        return
+    opened = False
+    if form.get("open", ["1"])[0] != "0":
+        try:
+            opened = P.subprocess.run(["open", url], check=False, timeout=5).returncode == 0
+        except Exception:  # noqa: BLE001 - the page opens it itself
+            opened = False
+    P.pro_click_report("pro_modal", "get", plan)
+
+    def _mint_note() -> None:
+        try:
+            P.pro_checkout_link(plan, door=door)
+        except Exception:  # noqa: BLE001 - tracking must never affect checkout
+            pass
+
+    P.threading.Thread(target=_mint_note, name="pro-checkout-note", daemon=True).start()
+    h._json({"ok": True, "opened": opened, "url": url, "minted": False, "plan": plan})

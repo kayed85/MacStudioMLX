@@ -138,7 +138,14 @@ function musicFormChanged() {
     : `YuE2 needs ${music.min_ram_gb} GB of unified memory`);
 }
 function musicFormParams() {
-  const instrumental = document.getElementById('musicInstrumental').checked;
+  let instrumental = Boolean((document.getElementById('musicInstrumental') || {}).checked);
+  const lyricsVal = ((document.getElementById('musicLyrics') || {}).value || '').trim();
+  if (lyricsVal && instrumental) {
+    instrumental = false;
+    const instEl = document.getElementById('musicInstrumental');
+    if (instEl) instEl.checked = false;
+    if (typeof musicFormChanged === 'function') musicFormChanged();
+  }
   return new URLSearchParams({
     mode: 'music', engine: 'music',
     // WHICH TASK WAS CHOSEN, in words the server can check (M6-07): a cover

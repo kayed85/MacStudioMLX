@@ -69,10 +69,17 @@ def post_oneshot(h, path, qs, ctype) -> None:
         job = P.make_job(form)
     except P.CharacterRequestError as exc:
         h._json({"ok": False, "error": str(exc)}, 400); return
+    _h3_ref = P.h3_job_settings_refusal(job.get("params") or {})
+    if _h3_ref:
+        h._json({"ok": False, "error": _h3_ref[1], "code": _h3_ref[0]}, 400); return
     take = (job.get("params") or {}).get("take") or {}
     if not take:
         # make_job refused the take (it logs why) — say so instead of queueing a clip
         h._json({"ok": False, "error": "the request did not become a One Shot — check seconds and engine"}, 400); return
+    # H71: refuse before queueing when the base video model is missing.
+    _base = P.base_models_refusal(job.get("params") or {})
+    if _base:
+        h._json({"ok": False, **_base}, 400); return
     # 4.19.8: a model whose licence asks for an "I accept" (model_licences.py).
     _lic = P.job_licence_refusal(job.get("params") or {})
     if _lic:

@@ -32,14 +32,20 @@ function _wireModeGroupTabSemantics() {
 // Translate the markup first (docs/TRANSLATING.md) — a no-op in English —
 // so every later startup step reads the page in its final language.
 applyI18n(document);
+// Feedback 3: static Video-form explanations become a "?" (tips.js), after the page is translated.
+if (typeof helpifyHints === 'function') helpifyHints();
 i18nFillLanguageMenu();
 studioMotionInit();
 // Licence screens (4.19.8): wrap fetch() first, so a 451 licence_required
 // from any later call opens the model's licence instead of a bare error.
 installLicenceGate();
+if (BOOT.model_choice_due) openModelChoices(true);
+else if (BOOT.model_choice_active) initModelChoiceChip();
 // Grey out what the picked model cannot do (model_capabilities.py rows).
 capInstall();
 proStatusRefresh();
+// Mount the Studio top bar.
+topbarInit();
 musicInit();
 speechInit();
 voicesInit();
@@ -78,7 +84,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) poll
 // click that landed mid-rewrite could be lost. A single delegated
 // listener on document survives every rewrite + costs nothing.
 document.addEventListener('click', (e) => {
-  const btn = e.target.closest('[data-action="retry"], [data-action="retry-smaller"], [data-action="dismiss"], [data-action="stop-early"], [data-action="resume"], [data-action="split"], [data-action="reopen"], [data-action="repair-engine"], [data-action="repair-h3"]');
+  const btn = e.target.closest('[data-action="retry"], [data-action="retry-smaller"], [data-action="retry-h3-smaller"], [data-action="retry-anyway"], [data-action="dismiss"], [data-action="stop-early"], [data-action="resume"], [data-action="split"], [data-action="reopen"], [data-action="repair-engine"], [data-action="repair-h3"], [data-action="repair-model"]');
   if (!btn) return;
   e.stopPropagation();
   e.preventDefault();
@@ -92,6 +98,11 @@ document.addEventListener('click', (e) => {
   // 4.19.5: the same for the Hailuo H3 venv (POST /h3/repair).
   if (btn.dataset.action === 'repair-h3') {
     if (typeof h3RepairStart === 'function') h3RepairStart();
+    return;
+  }
+  // H65: one-click Repair for an incomplete model pack (POST /models/repair).
+  if (btn.dataset.action === 'repair-model') {
+    if (typeof modelRepairStart === 'function') modelRepairStart(btn.dataset.repo || '');
     return;
   }
   // A third delegated action in the same row, for the same reason the other
@@ -114,6 +125,12 @@ document.addEventListener('click', (e) => {
     // classes — re-queues one quality rung down at a scaled canvas + roughly
     // half the length, instead of the identical job that just died.
     if (typeof retryJob === 'function') retryJob(id, { smaller: true });
+  } else if (btn.dataset.action === 'retry-h3-smaller') {
+    // 29 Nov 2026: H3 memory refusal - the smaller size the Studio found to fit now.
+    if (typeof retryJob === 'function' && btn.dataset.tier) retryJob(id, { overrides: { h3_tier: btn.dataset.tier } });
+  } else if (btn.dataset.action === 'retry-anyway') {
+    // 29 Nov 2026: H3 memory refusal - start it regardless (the person's choice).
+    if (typeof retryJob === 'function') retryJob(id, { overrides: { h3_mem_override: 'on' } });
   } else {
     window._dismissedFailureId = id;
     if (typeof poll === 'function') poll();
@@ -204,9 +221,14 @@ try { if (typeof applyAppearance === 'function') applyAppearance(); } catch (e) 
 // The player scales to leave the Outputs pane a header and a row of cards on
 // every screen (queue.js, fitStagePlayer).
 initStagePlayerFit();
+// Mode tiles share their rows out evenly, so no row is left with one tile (boot.js).
+try { modeBarBalanceInstall(); } catch (e) {}
+// Easy / Advanced: the remembered choice, applied before anyone looks (boot.js).
+try { formLevelInstall(); } catch (e) {}
 // install_step `first_use`: one report the first time anyone clicks or types
 // on the page (health.js).
 try { armFirstUseReport(); } catch (e) {}
+try { armFirstRunPrefillTag(); } catch (e) {}
 // `/?open_film=<id>` opens that film in the Editor — the link an imported
 // cut answers with (`POST /storyboard/edit/import`), and what the Panel's
 // "Open in editor" sends. An identifier only, never a path; the editor's one
@@ -218,4 +240,41 @@ try { armFirstUseReport(); } catch (e) {}
   const go = () => { try { if (typeof edOpenBoard === 'function') edOpenBoard(id); } catch (e) {} };
   if (document.readyState === 'complete') setTimeout(go, 0);
   else window.addEventListener('load', go, { once: true });
+})();
+// TEST PANELS ONLY: `/?pro=1` opens the Pro window on load (a live preview for Mr Bizarro; `&plan=founding` rings
+// the Founding card; `&where=settings` opens it as Settings > Pro would, on the licence row). A real install never shows the TEST PANEL badge, so the flag does nothing there.
+(() => {
+  let q = null;
+  try { q = new URLSearchParams(window.location.search); } catch (e) { return; }
+  if (!q || q.get('pro') !== '1' || !document.querySelector('.test-badge')) return;
+  const go = () => {
+    document.querySelectorAll('.models-modal').forEach(m => { if (m.id !== 'proModal') m.style.display = 'none'; });
+    try { if (typeof openProModal === 'function') openProModal(null, q.get('where') || 'topbar', q.get('plan') || null, q.get('door') || null); } catch (e) {}
+  };
+  if (document.readyState === 'complete') setTimeout(go, 1200);
+  else window.addEventListener('load', () => setTimeout(go, 1200), { once: true });
+})();
+// Every text field that holds the user's own words (a prompt, a title, a
+// character or file name) picks its direction from what was typed: Arabic
+// and Hebrew read right to left, English and file paths left to right,
+// even inside a right-to-left page. Technical fields opt out with .mono.
+(() => {
+  const fields = 'textarea, input:not([type]), input[type="text"], input[type="search"]';
+  const mark = (root) => {
+    try {
+      if (root.matches?.(fields) && !root.hasAttribute('dir') && !root.classList.contains('mono')) {
+        root.setAttribute('dir', 'auto');
+      }
+      root.querySelectorAll?.(fields).forEach(el => {
+        if (!el.hasAttribute('dir') && !el.classList.contains('mono')) el.setAttribute('dir', 'auto');
+      });
+    } catch (e) {}
+  };
+  mark(document);
+  // Screens built after boot (modals, the Editor's inspector) get the same rule.
+  try {
+    new MutationObserver((rows) => {
+      for (const r of rows) for (const n of r.addedNodes) if (n.nodeType === 1) mark(n);
+    }).observe(document.body, { childList: true, subtree: true });
+  } catch (e) {}
 })();

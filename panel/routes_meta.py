@@ -254,6 +254,46 @@ def get_panel_bug_context(h, parsed) -> None:
         h._json({"error": f"context build failed: {exc}"}, 500)
 
 
+@get("/panel/support-diagnostics")
+def get_panel_support_diagnostics(h, parsed) -> None:
+    # Support diagnostics (29 Nov 2026): the fixed facts every support message carries by default
+    # (support_diagnostics.py). The form's "See what's sent" shows exactly this JSON; `id` is the
+    # frozen copy Send uploads, so the preview and the upload are the same bytes. The Mac app reads
+    # the same route and merges its own system and Pro fields over it.
+    import support_diagnostics as SD
+    screen = parse_qs(parsed.query).get("screen", ["unknown"])[0]
+    try:
+        payload = SD.collect(P, screen)
+    except Exception as exc:                                # noqa: BLE001
+        h._json({"error": f"diagnostics build failed: {type(exc).__name__}"}, 500)
+        return
+    h._json({"id": SD.freeze(payload), "diagnostics": payload})
+
+
+@post("/panel/support-diagnostics/send")
+def post_panel_support_diagnostics_send(h, path, qs, ctype) -> None:
+    # Upload the frozen payload to the support server (Pinokio: the email then carries the
+    # D-code it answers; any Studio: a Support S-code attaches it to that ticket). Only called
+    # when the person left "Include diagnostics" ticked or pressed "Send my diagnostics".
+    import support_diagnostics as SD
+    try:
+        length = int(h.headers.get("Content-Length") or "0")
+    except ValueError:
+        length = 0
+    if length <= 0 or length > 4096:
+        h._json({"ok": False, "error": "bad_body"}, 400); return
+    try:
+        body = P.json.loads(h.rfile.read(length).decode() or "{}")
+    except (P.json.JSONDecodeError, UnicodeDecodeError):
+        h._json({"ok": False, "error": "bad_body"}, 400); return
+    code = str(body.get("code") or "").strip().upper() or None
+    if code and not SD.CODE_RE.match(code):
+        h._json({"ok": False, "error": "bad_code"}, 400); return
+    payload = SD.frozen(body.get("id")) or SD.collect(P, str(body.get("screen") or "unknown"))
+    res = SD.send(payload, P.STATE_DIR, code)
+    h._json(res, 200 if res.get("ok") else 502)
+
+
 @get("/storage")
 def get_storage(h, parsed) -> None:
     # What can be reclaimed on this disk. Walks the real directories, so
@@ -363,6 +403,42 @@ def post_star_click(h, path, qs, ctype) -> None:
         _via = "link"
     P._analytics_capture("star_prompt", {"via": _via})
     h._json({"ok": True}); return
+
+
+@get("/version/rollback")
+def get_version_rollback(h, parsed) -> None:
+    # Settings > Updates > Earlier versions (version_rollback.py): the releases of the last 10 days,
+    # the running one marked, the rolled-back line and what blocks a switch right now.
+    lang = (parse_qs(parsed.query).get("lang") or [""])[0][:16] or None
+    h._json(P._version_rollback.view(lang))
+
+
+@post("/version/rollback")
+def post_version_rollback(h, path, qs, ctype) -> None:
+    # {tag, when}: when=now switches (Pinokio) or hands the tag to the Mac app; when=after_queue
+    # waits for the running render and the queue; when=cancel drops a waiting switch.
+    _rb = h._read_form_body()
+    if _rb is None:
+        return
+    _body, form = _rb
+    def _f(k):
+        v = form.get(k, [""])
+        return str((v[0] if isinstance(v, list) else v) or "").strip()
+    when = _f("when") or "now"
+    if when == "cancel":
+        h._json(P._version_rollback.cancel()); return
+    if when == "after_queue":
+        code, payload = P._version_rollback.schedule(_f("tag"))
+    else:
+        code, payload = P._version_rollback.start(_f("tag"))
+    h._json(payload, code)
+
+
+@post("/version/rollback/latest")
+def post_version_rollback_latest(h, path, qs, ctype) -> None:
+    # Back to latest: one event, then the page runs the normal Update (Pinokio) or asks the app.
+    P._version_rollback.back_to_latest_noted()
+    h._json({"ok": True, "install": "mac-app" if P._dist.is_mac_app() else "pinokio"})
 
 
 @post("/version/finish")
@@ -604,10 +680,28 @@ def post_analytics_ui(h, path, qs, ctype) -> None:
     elif event == "pro_click":
         where, action = str(_f("where")).strip(), str(_f("action")).strip()
         plan = str(_f("plan")).strip()
+        bar = str(_f("bar")).strip()
+        src = str(_f("from")).strip()
         if (where not in P.PRO_HINT_WHERE or action not in P.PRO_CLICK_ACTIONS
-                or (plan and plan not in P.PRO_CLICK_PLANS)):
+                or (plan and plan not in P.PRO_CLICK_PLANS)
+                or (bar and bar not in P.PRO_TOPBAR_DESIGNS)
+                or (src and src not in P.PRO_LICENCE_FROM)):
             h._json({"ok": False, "error": "unknown pro_click"}, 400); return
-        P.pro_click_report(where, action, plan)
+        P.pro_click_report(where, action, plan, bar, src)
+    elif event == "support_click":
+        # The Support control of the Studio top bar (webapp/js/topbar.js): which control
+        # and which design. Nothing else; the page cannot add a field.
+        where, bar = str(_f("where")).strip(), str(_f("bar")).strip()
+        if where not in P.SUPPORT_CLICK_WHERE or bar not in P.PRO_TOPBAR_DESIGNS:
+            h._json({"ok": False, "error": "unknown support_click"}, 400); return
+        P._analytics_capture("support_click", {"where": where, "bar": bar, "version": P.running_version()})
+    elif event == "feature_used" and str(_f("feature")).strip() == "first_clip":
+        # The first-run starter card: three closed answers, once per install
+        # each (first_clip_report); `done` is the server's, never the page's.
+        detail = str(_f("detail")).strip()
+        if detail not in P.FIRST_CLIP_PAGE_EVENTS:
+            h._json({"ok": False, "error": "unknown detail"}, 400); return
+        P.first_clip_report(detail)
     elif event == "feature_used":
         feature = str(_f("feature")).strip()
         if feature not in ("editor_open", "editor_export", "enhance_prompt", "share"):
@@ -703,8 +797,24 @@ def post_star_prompt_star(h, path, qs, ctype) -> None:
              "stars": (P.star_github_check().get("stars"))})
 
 
+#: How many edited file names a local-edits refusal carries; `files_total` has the count.
+VERSION_PULL_FILES_MAX = 20
+
+
 @post("/version/pull")
 def post_version_pull(h, path, qs, ctype) -> None:
+    # `edits` (form field) is the person's consent to a local-edits refusal:
+    # "stash" only (Update never discards edits). Without it local edits stop
+    # the update exactly as before; nothing is set aside unless the request asks.
+    _read_form = getattr(h, "_read_form_body", None)
+    if _read_form is not None:
+        _rb = _read_form()
+        if _rb is None:
+            return
+        _, form = _rb
+    else:
+        form = {}
+    edits = (form.get("edits") or [None])[0]
     if P._dist.is_mac_app():
         h._json({"ok": False, "app_updates": True,
                  "error": P._dist.MAC_APP_UPDATES}, 409)
@@ -713,10 +823,14 @@ def post_version_pull(h, path, qs, ctype) -> None:
     if branch != "main":
         h._json({"ok": False, "error": f"Update needs main; this copy is on '{branch}'. Keep local branch work before switching."}, 409)
         return
+    if edits is not None and edits not in P.update_transaction.EDITS_CHOICES:
+        h._json({"ok": False, "code": "bad_choice",
+                 "error": "Unknown choice for local edits. Nothing was changed."}, 400)
+        return
     try:
         tx = P.update_transaction.Transaction(P.ROOT)
         before = P._git_capture(["rev-parse", "HEAD"])
-        rec = tx.prepare()
+        rec = tx.prepare(edits)
         P._detect_local_install_state()
         current = rec["phase"] in ("current", "succeeded") and not P.get_version_state().get("stale_process")
         changed = tx.git("diff", "--name-only", before, rec["candidate"]).splitlines()
@@ -739,7 +853,20 @@ def post_version_pull(h, path, qs, ctype) -> None:
             if code >= 400:
                 h._json(payload, code)
                 return
-        h._json({"ok": True, "moved": before != rec["candidate"], "state": P.get_version_state()})
+        aside = (rec.get("set_aside") or None) if edits else None
+        if aside:
+            aside = {"how": aside.get("how"), "message": aside.get("message", ""),
+                     "files": aside.get("files", [])[:VERSION_PULL_FILES_MAX],
+                     "files_total": len(aside.get("files", []))}
+        h._json({"ok": True, "moved": before != rec["candidate"], "set_aside": aside,
+                 "state": P.get_version_state()})
+    except P.update_transaction.LocalEdits as exc:
+        # No update is in flight, so the page may ask to set edits aside or cancel.
+        with P._VERSION_LOCK:
+            P._VERSION_STATE.update(pull_state="error", pull_message=str(exc))
+        h._json({"ok": False, "error": str(exc), "code": "local_edits",
+                 "files": exc.files[:VERSION_PULL_FILES_MAX], "files_total": len(exc.files),
+                 "state": P.get_version_state()}, 409)
     except P.update_transaction.UpdateError as exc:
         with P._VERSION_LOCK:
             P._VERSION_STATE.update(pull_state="error", pull_message=str(exc))

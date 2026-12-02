@@ -222,6 +222,83 @@ def _mlx_mem_summary() -> float:
     return _MLX_RUN_PEAK_GIB
 
 
+def _ic_stage_memory(pipe):
+    """Per-stage MLX memory for the IC lanes (Colorize, Motion Control, Remake,
+    Ingredients, Upscale x2), which logged none.
+
+    The engine's generate_and_save is one call, so the stage boundaries are
+    marked by wrapping the pipeline's own steps on THIS instance and the
+    module's denoise loop for THIS job: nothing in the engine is edited and
+    nothing is computed differently. Each line is that stage's own peak (the
+    counter is reset at every boundary), with what stays loaded after it.
+    Returns a function that puts the denoise loop back; call it in `finally`.
+    """
+    try:
+        import ltx_pipelines_mlx.ic_lora as _icm                 # noqa: PLC0415
+    except Exception:                                            # noqa: BLE001
+        return lambda: None
+
+    def _wrap(name: str, after: str, before: str | None = None) -> None:
+        fn = getattr(pipe, name, None)
+        if not callable(fn):
+            return
+
+        def _staged(*a, **k):
+            if before:
+                _mlx_phase_mem(before)
+            try:
+                return fn(*a, **k)
+            finally:
+                _mlx_phase_mem(after)
+        setattr(pipe, name, _staged)
+
+    _wrap("_encode_text", "text encode (text encoder loaded)")
+    _wrap("load", "load transformer, video encoder, upscaler",
+          before="text encoder freed")
+    _wrap("_fuse_loras", "adapter attached")
+    _wrap("_create_conditionings", "encode control clip and start picture")
+    _wrap("_reload_clean_transformer", "transformer reload for stage 2",
+          before="latent upscale and full-size start picture")
+    _wrap("_load_decoders", "load decoders", before="generation parts freed")
+    _wrap("_decode_and_save_video", "decode and save")
+    _orig_loop = _icm.denoise_loop
+    _n = [0]
+
+    def _staged_loop(*a, **k):
+        _n[0] += 1
+        try:
+            return _orig_loop(*a, **k)
+        finally:
+            _mlx_phase_mem(f"denoise stage {_n[0]}")
+    _icm.denoise_loop = _staged_loop
+
+    def _restore() -> None:
+        if _icm.denoise_loop is _staged_loop:
+            _icm.denoise_loop = _orig_loop
+    return _restore
+
+
+def _ic_reload_is_unused(pipe) -> bool:
+    """True when this engine build's two-stage IC walk never uses the
+    transformer it reloads for stage 2.
+
+    ICLoraPipeline.generate builds ONE X0Model around the stage-1 transformer
+    and hands that same wrapper to the stage-2 denoise loop. The "clean"
+    transformer `_reload_clean_transformer` reads from disk is assigned to
+    `pipe.dit`, which stage 2 never reads: it only sits in memory beside the
+    one doing the work (measured 25 Nov 2026, Remake Q4: 11.2 GiB active
+    before the reload, 22.3 after; the Q8 pack doubles 20.6). Read from the
+    engine's own source, so a build that does switch transformers for stage 2
+    is left alone.
+    """
+    try:
+        import inspect                                           # noqa: PLC0415
+        src = inspect.getsource(type(pipe).generate)
+    except Exception:                                            # noqa: BLE001
+        return False
+    return src.count("X0Model(") == 1 and "_reload_clean_transformer()" in src
+
+
 def _aggressive_cleanup_before_generate() -> None:
     """Minimize Metal heap fragmentation before pipeline generation."""
     try:
@@ -990,6 +1067,100 @@ def _hf_unreachable_message(repo: str, exc: BaseException) -> str | None:
             "is online and can open huggingface.co, then make the clip again.")
 
 
+def _hf_source_mod():
+    """scripts/hf_source.py (the China mirror rule), or None when missing."""
+    import importlib
+    try:
+        return importlib.import_module("scripts.hf_source")
+    except ImportError:
+        pass
+    import sys as _sys
+    from pathlib import Path as _Path
+    here = _Path(__file__).resolve().parent / "scripts"
+    if here.is_dir() and str(here) not in _sys.path:
+        _sys.path.insert(0, str(here))
+    try:
+        return importlib.import_module("hf_source")
+    except ImportError:
+        return None
+
+
+def _hf_hub_root():
+    from pathlib import Path as _Path
+    explicit = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if explicit:
+        return _Path(explicit).expanduser()
+    home = os.environ.get("HF_HOME")
+    if home:
+        return _Path(home).expanduser() / "hub"
+    return _Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _hf_offline_env() -> bool:
+    return (os.environ.get("HF_HUB_OFFLINE") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _mirror_seed_hf_lora(repo_id: str, *, after_connect_error: bool = False) -> str | None:
+    """Seed a cataloged HF LoRA repo into the local Hugging Face hub cache via
+    scripts/hf_source.py (China mirror fallback, fleet H61).
+
+    Order:
+      1. Before snapshot_download (after_connect_error=False): only runs when the
+         session already chose the mirror (hf_source.use_mirror() is True).
+      2. After a connection failure on snapshot_download (after_connect_error=True):
+         marks Hugging Face unreachable for the session and falls back to the mirror.
+
+    Returns the verified local snapshot directory path when seeded, or None when
+    the mirror does not apply. Raises RuntimeError if the mirror download fails."""
+    if _hf_offline_env():
+        return None
+    hs = _hf_source_mod()
+    if hs is None or not hs.mirror_base() or hs.mode() == "hf":
+        return None
+    if after_connect_error:
+        if not hs.catalog_repo(repo_id):
+            return None
+        hs.mark_unreachable()
+    else:
+        if not hs.use_mirror():
+            return None
+        if not hs.catalog_repo(repo_id):
+            emit({"event": "log",
+                  "line": f"  Hugging Face cannot be reached and {repo_id} cannot come "
+                          f"from the China mirror ({hs.hf_only_reason(repo_id)})."})
+            return None
+    hub = _hf_hub_root()
+    last = {"pct": -10}
+
+    def say(msg):
+        emit({"event": "log", "line": f"  [download] {msg}"})
+
+    def prog(done, total):
+        pct = int(done * 100 / max(1, total))
+        if pct >= last["pct"] + 10:
+            last["pct"] = pct
+            say(f"{repo_id}: {done / 1e9:.2f} of {total / 1e9:.2f} GB from the China mirror")
+
+    try:
+        ok = hs.seed_hub_cache(repo_id, hub, log=say, progress=prog)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"Phosphene could not download {repo_id} from the China mirror "
+            f"(hf-mirror.com): {str(exc)[:200]}. What is downloaded is kept; "
+            f"make the clip again to continue."
+        ) from exc
+    if not ok:
+        return None
+    say(f"{repo_id}: every file checked against Hugging Face's checksums.")
+    rdir = hs._repo_dir(hub, repo_id)
+    try:
+        rev = (rdir / "refs" / "main").read_text(encoding="utf-8").strip()
+    except OSError:
+        rev = str(hs.catalog_repo(repo_id)["revision"])
+    snap = rdir / "snapshots" / rev
+    return str(snap) if snap.is_dir() else None
+
+
 def _resolve_lora_path(path: str) -> str:
     """Resolve a LoRA path to a local .safetensors file.
 
@@ -997,8 +1168,10 @@ def _resolve_lora_path(path: str) -> str:
     which calls `mx.load(path)` — that only accepts a local filesystem
     path, not a HuggingFace repo id. So when the panel sends a path that
     looks like an HF id (`<org>/<repo>` without a file extension), we
-    resolve it here via `snapshot_download` and pick the largest
-    .safetensors in the resulting directory (the LoRA weights file).
+    resolve it here via `snapshot_download` (falling back to the checked
+    China mirror via scripts/hf_source.py when Hugging Face cannot be
+    reached) and pick the largest .safetensors in the resulting directory
+    (the LoRA weights file).
 
     Cached files land in ~/.cache/huggingface/, so the second job using
     the same LoRA hits a no-op verify pass instead of a re-download."""
@@ -1016,66 +1189,77 @@ def _resolve_lora_path(path: str) -> str:
     # one forward slash and no path-traversal chars.
     if p.count("/") != 1 or ".." in p:
         raise FileNotFoundError(f"LoRA path neither a file nor an HF id: {p}")
-    emit({"event": "log",
-          "line": f"  resolving HF LoRA: {p} (snapshot_download …)"})
-    try:
-        from huggingface_hub import snapshot_download
-        from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
-    except ImportError as exc:
-        raise RuntimeError(
-            f"need huggingface_hub to resolve HF LoRA {p}: {exc}"
-        ) from exc
-    try:
-        repo_dir = snapshot_download(repo_id=p, allow_patterns=["*.safetensors"])
-    except (ValueError, OSError) as exc:
-        # huggingface_hub's HFValidationError is a ValueError: "Repo id must be
-        # in the form 'repo_name' or 'namespace/repo_name'". A user never typed
-        # an id — the value is a LoRA path that no longer resolves (moved,
-        # renamed, a relative path with a space). Name the file, not the rule.
-        if type(exc).__name__ in ("HFValidationError",) or "Repo id must be" in str(exc):
-            raise FileNotFoundError(
-                f"LoRA file not found: {p} — it is not on disk and it is not a Hugging Face "
-                f"repo id. It was probably moved or deleted after it was picked; pick it again.") from exc
-        unreachable = _hf_unreachable_message(p, exc)
-        if unreachable:
-            raise RuntimeError(unreachable) from exc
-        raise
-    except GatedRepoError as exc:
-        # Most Lightricks LoRAs are gated — they require accepting a
-        # license on the model page AND an HF token authenticated with
-        # an account that has accepted. Translate the upstream traceback
-        # into something the user can act on.
-        raise RuntimeError(
-            f"This LoRA is gated on Hugging Face. To use it: "
-            f"(1) visit https://huggingface.co/{p} and click 'Agree and "
-            f"access repository' to accept the license. "
-            f"(2) get a token at https://huggingface.co/settings/tokens "
-            f"with read access. "
-            f"(3) run `hf auth login` in Terminal and paste the token. "
-            f"(4) restart the panel."
-        ) from None
-    except RepositoryNotFoundError:
-        raise RuntimeError(
-            f"Hugging Face repo not found: {p}. Check the repo id."
-        ) from None
-    except Exception as exc:
-        # Catch the generic 401 too — `snapshot_download` raises a
-        # different exception class for "not authenticated" (no token at
-        # all) than for "authenticated but not approved for this gated
-        # repo" (GatedRepoError). The string-match keeps both paths
-        # consistent for the user.
-        msg = str(exc)
-        unreachable = _hf_unreachable_message(p, exc)
-        if unreachable:
-            raise RuntimeError(unreachable) from exc
-        if "401" in msg or "gated" in msg.lower():
+    mirror_seed = globals().get("_mirror_seed_hf_lora")
+    repo_dir = mirror_seed(p) if mirror_seed else None
+    if repo_dir is None:
+        emit({"event": "log",
+              "line": f"  resolving HF LoRA: {p} (snapshot_download …)"})
+        try:
+            from huggingface_hub import snapshot_download
+            from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
+        except ImportError as exc:
             raise RuntimeError(
-                f"Could not access HF LoRA {p} (401 Unauthorized). "
-                f"Accept the license at https://huggingface.co/{p} and "
-                f"run `hf auth login` in Terminal to set up your token, "
-                f"then restart the panel."
+                f"need huggingface_hub to resolve HF LoRA {p}: {exc}"
+            ) from exc
+        try:
+            repo_dir = snapshot_download(repo_id=p, allow_patterns=["*.safetensors"])
+        except (ValueError, OSError) as exc:
+            # huggingface_hub's HFValidationError is a ValueError: "Repo id must be
+            # in the form 'repo_name' or 'namespace/repo_name'". A user never typed
+            # an id — the value is a LoRA path that no longer resolves (moved,
+            # renamed, a relative path with a space). Name the file, not the rule.
+            if type(exc).__name__ in ("HFValidationError",) or "Repo id must be" in str(exc):
+                raise FileNotFoundError(
+                    f"LoRA file not found: {p} — it is not on disk and it is not a Hugging Face "
+                    f"repo id. It was probably moved or deleted after it was picked; pick it again.") from exc
+            unreachable = _hf_unreachable_message(p, exc)
+            if unreachable:
+                if mirror_seed and "HF_HUB_OFFLINE" not in unreachable:
+                    repo_dir = mirror_seed(p, after_connect_error=True)
+                if repo_dir is None:
+                    raise RuntimeError(unreachable) from exc
+            else:
+                raise
+        except GatedRepoError as exc:
+            # Most Lightricks LoRAs are gated — they require accepting a
+            # license on the model page AND an HF token authenticated with
+            # an account that has accepted. Translate the upstream traceback
+            # into something the user can act on.
+            raise RuntimeError(
+                f"This LoRA is gated on Hugging Face. To use it: "
+                f"(1) visit https://huggingface.co/{p} and click 'Agree and "
+                f"access repository' to accept the license. "
+                f"(2) get a token at https://huggingface.co/settings/tokens "
+                f"with read access. "
+                f"(3) run `hf auth login` in Terminal and paste the token. "
+                f"(4) restart the panel."
             ) from None
-        raise
+        except RepositoryNotFoundError:
+            raise RuntimeError(
+                f"Hugging Face repo not found: {p}. Check the repo id."
+            ) from None
+        except Exception as exc:
+            # Catch the generic 401 too — `snapshot_download` raises a
+            # different exception class for "not authenticated" (no token at
+            # all) than for "authenticated but not approved for this gated
+            # repo" (GatedRepoError). The string-match keeps both paths
+            # consistent for the user.
+            msg = str(exc)
+            unreachable = _hf_unreachable_message(p, exc)
+            if unreachable:
+                if mirror_seed and "HF_HUB_OFFLINE" not in unreachable:
+                    repo_dir = mirror_seed(p, after_connect_error=True)
+                if repo_dir is None:
+                    raise RuntimeError(unreachable) from exc
+            elif "401" in msg or "gated" in msg.lower():
+                raise RuntimeError(
+                    f"Could not access HF LoRA {p} (401 Unauthorized). "
+                    f"Accept the license at https://huggingface.co/{p} and "
+                    f"run `hf auth login` in Terminal to set up your token, "
+                    f"then restart the panel."
+                ) from None
+            else:
+                raise
     candidates = []
     for name in os.listdir(repo_dir):
         if name.lower().endswith(".safetensors"):
@@ -1571,10 +1755,27 @@ def _install_split_prompt_encode_patch() -> None:
     PE = _blocks.PromptEncoder
     _orig_load, _orig_encode = PE.load, PE.encode
 
+    def _text_encoder_poisoned(te) -> bool:
+        # Real GemmaLanguageModel initialises _model=_tokenizer=None; if load()
+        # failed after assigning self._text_encoder, either stays None and every
+        # later call hits "Model not loaded. Call load() first." (H69).
+        if te is None:
+            return False
+        if hasattr(te, "_model") and te._model is None:
+            return True
+        if hasattr(te, "_tokenizer") and te._tokenizer is None:
+            return True
+        return False
+
     def _load_text_model(self):
+        if _text_encoder_poisoned(self._text_encoder):
+            self._text_encoder = None
         if self._text_encoder is None:
-            self._text_encoder = _blocks.GemmaLanguageModel()
-            self._text_encoder.load(self.gemma_model_id)
+            # Load, then publish: a failed load must never leave a half-built
+            # GemmaLanguageModel cached on PromptEncoder (H69).
+            cand = _blocks.GemmaLanguageModel()
+            cand.load(self.gemma_model_id)
+            self._text_encoder = cand
             _blocks.aggressive_cleanup()
 
     def _read_connector_now(fx):
@@ -1629,7 +1830,18 @@ def _install_split_prompt_encode_patch() -> None:
 
     def load(self):
         if not split_prompt_encode_wanted():
-            _orig_load(self)
+            if _text_encoder_poisoned(getattr(self, "_text_encoder", None)):
+                self._text_encoder = None
+            try:
+                _orig_load(self)
+            except Exception:
+                # Upstream PromptEncoder.load() assigns self._text_encoder
+                # before .load() succeeds; drop any half-loaded encoder so a
+                # retry after the model pack lands reloads cleanly (H69).
+                if _text_encoder_poisoned(getattr(self, "_text_encoder", None)):
+                    self._text_encoder = None
+                    self._feature_extractor = None
+                raise
             _read_connector_now(getattr(self, "_feature_extractor", None))
             return None
         # Text model only: the connector loads after it is gone (encode).
@@ -3836,6 +4048,15 @@ def apply_mlx_cache_policy() -> None:
                       "line": "[mlx] low-RAM streaming: transformer blocks are read from disk as needed and the Metal cache is off — slower per step, far smaller peak."})
             return
         mx.set_cache_limit(int(_MLX_CACHE_LIMIT))
+        # Measurement guard, off unless asked: LTX_MLX_MEMORY_LIMIT_GIB tells
+        # MLX how much it may hold while evaluating, so a profiling run on a
+        # Mac someone is using waits for memory instead of growing into swap.
+        _lim = (os.environ.get("LTX_MLX_MEMORY_LIMIT_GIB") or "").strip()
+        if _lim:
+            try:
+                mx.set_memory_limit(int(float(_lim) * 1024**3))
+            except (TypeError, ValueError):
+                pass
     except Exception as exc:                          # noqa: BLE001
         if not _MLX_CACHE_ANNOUNCED:
             _MLX_CACHE_ANNOUNCED = True
@@ -4346,6 +4567,13 @@ for line in sys.__stdin__:
             })
         except Exception as exc:
             _last_activity = time.time()
+            # Drop any half-loaded cached pipeline so the next retry reloads
+            # cleanly instead of hitting "Model not loaded. Call load() first." (H69).
+            try:
+                with _pipe_lock:
+                    release_pipelines(None)
+            except Exception:
+                pass
             emit({"event": "error", "id": job_id, "error": str(exc), "trace": traceback.format_exc()})
         finally:
             # Always clear the per-call TeaCache config so a future
@@ -4475,6 +4703,11 @@ for line in sys.__stdin__:
             })
         except Exception as exc:
             _last_activity = time.time()
+            try:
+                with _pipe_lock:
+                    release_pipelines(None)
+            except Exception:
+                pass
             emit({"event": "error", "id": job_id, "error": str(exc), "trace": traceback.format_exc()})
         finally:
             _is_busy = False
@@ -4654,6 +4887,11 @@ for line in sys.__stdin__:
             })
         except Exception as exc:
             _last_activity = time.time()
+            try:
+                with _pipe_lock:
+                    release_pipelines(None)
+            except Exception:
+                pass
             emit({"event": "error", "id": job_id, "error": str(exc), "trace": traceback.format_exc()})
         finally:
             _is_busy = False
@@ -4787,6 +5025,11 @@ for line in sys.__stdin__:
             })
         except Exception as exc:
             _last_activity = time.time()
+            try:
+                with _pipe_lock:
+                    release_pipelines(None)
+            except Exception:
+                pass
             emit({"event": "error", "id": job_id, "error": str(exc), "trace": traceback.format_exc()})
         finally:
             _is_busy = False
@@ -4934,6 +5177,14 @@ for line in sys.__stdin__:
             })
         except Exception as exc:
             _last_activity = time.time()
+            # A failed load/render can leave a half-loaded model cached.
+            # Reconnect and Retry must construct a fresh pipeline, just as
+            # the ordinary video action already does after a failure.
+            try:
+                with _pipe_lock:
+                    release_pipelines(None)
+            except Exception:
+                pass
             emit({"event": "error", "id": job_id, "error": str(exc), "trace": traceback.format_exc()})
         finally:
             # Clear so the next non-A2V action doesn't inherit a stale gate.
@@ -5028,6 +5279,14 @@ for line in sys.__stdin__:
             })
         except Exception as exc:
             _last_activity = time.time()
+            # A failed load/render can leave a half-loaded model cached.
+            # Reconnect and Retry must construct a fresh pipeline, just as
+            # the ordinary video action already does after a failure.
+            try:
+                with _pipe_lock:
+                    release_pipelines(None)
+            except Exception:
+                pass
             emit({"event": "error", "id": job_id, "error": str(exc), "trace": traceback.format_exc()})
         finally:
             _is_busy = False
@@ -5301,6 +5560,13 @@ for line in sys.__stdin__:
             # at 2x the sheet resolution. Colorize leaves this False (two-stage),
             # so restore stays byte-identical. Only set the kwarg when the panel
             # asked for it, so the pipeline default still wins otherwise.
+            # Remake: a start picture rides with the control clip. Each entry is
+            # (path, frame index, strength), the engine's own first-frame
+            # conditioning; the reference channel above is untouched. Only set
+            # when the panel sent one, so Colorize / Motion Control / Ingredients
+            # stay byte-identical.
+            if p.get("images"):
+                kwargs["images"] = [(str(i[0]), int(i[1]), float(i[2])) for i in p["images"]]
             if p.get("skip_stage_2"):
                 kwargs["skip_stage_2"] = True
             # Upscale ×2 (v4.11): one pass at the full target size — the
@@ -5338,7 +5604,41 @@ for line in sys.__stdin__:
                     "the ltx-2-mlx pipeline (need a build with skip_stage_2; "
                     "v0.14.8+ has it; the current pin is v0.14.19)."
                 )
-            out_path = pipe.generate_and_save(**kwargs)
+            # Same rule for Remake's start picture: an engine build that cannot
+            # take it would quietly render plain Motion Control (the clip's own
+            # subject comes back). Say so instead.
+            try:
+                import inspect as _insp                              # noqa: PLC0415
+                _params = _insp.signature(pipe.generate_and_save).parameters
+                _takes_images = ("images" in _params or any(
+                    v.kind is _insp.Parameter.VAR_KEYWORD for v in _params.values()))
+            except (TypeError, ValueError):
+                _takes_images = True
+            if p.get("images") and not _takes_images:
+                raise RuntimeError(
+                    "Remake needs an engine that takes a start picture together "
+                    "with the source clip, and this install's engine does not. "
+                    "Update Phosphene, then try again.")
+            # Remake asks for the lean walk (`skip_unused_reload`); every IC
+            # lane can be switched with LTX_IC_SKIP_UNUSED_RELOAD=1, or all of
+            # them back with =0. Same frames either way: the reloaded copy is
+            # not the one stage 2 runs on (see _ic_reload_is_unused).
+            _skip_env = (os.environ.get("LTX_IC_SKIP_UNUSED_RELOAD") or "").strip().lower()
+            _skip_reload = (_skip_env in ("1", "true", "on", "yes")
+                            or (bool(p.get("skip_unused_reload"))
+                                and _skip_env not in ("0", "false", "off", "no")))
+            if _skip_reload and _ic_reload_is_unused(pipe):
+                pipe._reload_clean_transformer = lambda: None
+                emit({"event": "log",
+                      "line": "stage 2 keeps the transformer already loaded; the "
+                              "second copy this engine reads and never uses is "
+                              "not loaded"})
+            _stages_off = _ic_stage_memory(pipe)
+            try:
+                out_path = pipe.generate_and_save(**kwargs)
+            finally:
+                _stages_off()
+            _mlx_mem_summary()
             # Drop the pipeline aggressively — restore jobs are rare and the
             # DiT+VAE cost is substantial; don't cache it like t2v/i2v.
             try:
@@ -5749,8 +6049,9 @@ for line in sys.__stdin__:
         p = msg.get("params", {}) or {}
         user_prompt = (p.get("prompt") or "").strip()
         mode = (p.get("mode") or "t2v").lower()
-        if mode not in ("t2v", "i2v"):
+        if mode not in ("t2v", "i2v", "design_layout"):
             mode = "t2v"
+        aspect = str(p.get("aspect") or "").strip()
         seed = _coerce_seed(p.get("seed", 10))
         if seed < 0:
             seed = 10
@@ -5772,74 +6073,99 @@ for line in sys.__stdin__:
             t0 = time.time()
             _mlx_mem_reset_run()
             lm = get_gemma_lm()
-            # Build augmented system prompt: official + Phosphene addendum.
-            base_sys = (lm.default_gemma_t2v_system_prompt if mode == "t2v"
-                        else lm.default_gemma_i2v_system_prompt)
-            addendum_lines = [
-                "",
-                "#### Phosphene addendum (overrides any conflict above):",
-                "- Preserve every camera-move and shot description the user",
-                "  wrote verbatim. Do not add invented camera motion.",
-                "- If the user said 'cool bike' / 'a guy' / vague nouns,",
-                "  keep them generic. DO NOT invent specific brands, model",
-                "  numbers, or location styles (no 'futuristic', 'neon-lit',",
-                "  'polished chrome' unless the user said so).",
-                "- Color and lighting: prefer one or two concrete words",
-                "  ('warm afternoon sun', 'overcast sky') over flowery",
-                "  cascades ('shimmering golden hour bathed in...').",
-                "- Audio sentence stays as one trailing line that begins",
-                "  with 'Audio:'.",
-            ]
-            if not translate:
-                addendum_lines += [
-                    "",
-                    "#### Language (overrides the base instruction above):",
-                    "- Write the enhanced prompt in the SAME language the",
-                    "  user's original prompt is written in. Do NOT",
-                    "  translate it to English.",
-                ]
-            if preserve_tokens:
-                addendum_lines += [
-                    "",
-                    "#### LoRA trigger tokens — PRESERVE CASE-EXACT:",
-                    ("The user's prompt contains LoRA trigger tokens that "
-                     "MUST appear in the output exactly as written, "
-                     "lowercase, no spelling changes, no capitalization "
-                     "changes, no substitutions:"),
-                    "  " + ", ".join(preserve_tokens),
-                    ("These tokens identify trained character / style LoRAs. "
-                     "Re-casing or rewording them breaks tokenization and "
-                     "the LoRA will not fire. If you would normally rephrase "
-                     "(e.g. 'Bizarrotrn the man' → 'a man named Bizarro'), "
-                     "DO NOT — emit the token verbatim, in lowercase."),
-                ]
-            addendum_lines += _enhance_lora_notes_lines(p.get("lora_notes"))
-            augmented_sys = base_sys + "\n" + "\n".join(addendum_lines)
-            if mode == "t2v":
-                enhanced = lm.enhance_t2v(user_prompt, seed=seed,
-                                           system_prompt=augmented_sys)
-            else:
-                enhanced = lm.enhance_i2v(user_prompt, seed=seed,
-                                           system_prompt=augmented_sys)
-            # Post-hoc safety: case-exact restore for any preserve token
-            # that Gemma still managed to mutate. Catches "Bizarrotrn" →
-            # restore "bizarrotrn".
             restored: list[str] = []
-            for tok in preserve_tokens:
-                if not tok:
-                    continue
-                if tok in enhanced:
-                    continue  # already case-exact, no work
-                # Case-insensitive locate + replace with case-exact token.
-                import re
-                pat = re.compile(re.escape(tok), re.IGNORECASE)
-                new_enhanced, n = pat.subn(tok, enhanced)
-                if n > 0:
-                    enhanced = new_enhanced
-                    restored.append(tok)
-            if restored:
-                emit({"event": "log",
-                      "line": f"  [enhance] restored case-exact trigger(s): {', '.join(restored)}"})
+            if mode == "design_layout":
+                # Ming-Image-0.2-Design upstream MIT Figma-style JSON layout rewriter
+                # (inclusionAI/Ming-Image assets/t2i_rewriter_system_prompt.txt).
+                from scripts.ming_image import pins as _ming_pins
+                user_msg = user_prompt
+                if aspect and aspect.lower() not in ("match", "auto"):
+                    user_msg = f"Target aspect ratio: {aspect.rstrip('s')}\n\n{user_prompt}"
+                messages = [
+                    {"role": "system", "content": _ming_pins.DESIGN_LAYOUT_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                ]
+                raw = lm._enhance(messages, max_new_tokens=1024, seed=seed)
+                # Strip optional markdown code fences and normalize valid JSON cleanly.
+                cleaned = raw.strip()
+                i_obj, j_obj = cleaned.find("{"), cleaned.rfind("}")
+                if i_obj >= 0 and j_obj > i_obj:
+                    candidate = cleaned[i_obj : j_obj + 1]
+                    try:
+                        parsed_obj = json.loads(candidate)
+                        if isinstance(parsed_obj, dict):
+                            cleaned = json.dumps(parsed_obj, indent=2, ensure_ascii=False)
+                    except Exception:
+                        pass
+                enhanced = cleaned
+            else:
+                # Build augmented system prompt: official + Phosphene addendum.
+                base_sys = (lm.default_gemma_t2v_system_prompt if mode == "t2v"
+                            else lm.default_gemma_i2v_system_prompt)
+                addendum_lines = [
+                    "",
+                    "#### Phosphene addendum (overrides any conflict above):",
+                    "- Preserve every camera-move and shot description the user",
+                    "  wrote verbatim. Do not add invented camera motion.",
+                    "- If the user said 'cool bike' / 'a guy' / vague nouns,",
+                    "  keep them generic. DO NOT invent specific brands, model",
+                    "  numbers, or location styles (no 'futuristic', 'neon-lit',",
+                    "  'polished chrome' unless the user said so).",
+                    "- Color and lighting: prefer one or two concrete words",
+                    "  ('warm afternoon sun', 'overcast sky') over flowery",
+                    "  cascades ('shimmering golden hour bathed in...').",
+                    "- Audio sentence stays as one trailing line that begins",
+                    "  with 'Audio:'.",
+                ]
+                if not translate:
+                    addendum_lines += [
+                        "",
+                        "#### Language (overrides the base instruction above):",
+                        "- Write the enhanced prompt in the SAME language the",
+                        "  user's original prompt is written in. Do NOT",
+                        "  translate it to English.",
+                    ]
+                if preserve_tokens:
+                    addendum_lines += [
+                        "",
+                        "#### LoRA trigger tokens — PRESERVE CASE-EXACT:",
+                        ("The user's prompt contains LoRA trigger tokens that "
+                         "MUST appear in the output exactly as written, "
+                         "lowercase, no spelling changes, no capitalization "
+                         "changes, no substitutions:"),
+                        "  " + ", ".join(preserve_tokens),
+                        ("These tokens identify trained character / style LoRAs. "
+                         "Re-casing or rewording them breaks tokenization and "
+                         "the LoRA will not fire. If you would normally rephrase "
+                         "(e.g. 'Bizarrotrn the man' → 'a man named Bizarro'), "
+                         "DO NOT — emit the token verbatim, in lowercase."),
+                    ]
+                addendum_lines += _enhance_lora_notes_lines(p.get("lora_notes"))
+                augmented_sys = base_sys + "\n" + "\n".join(addendum_lines)
+                if mode == "t2v":
+                    enhanced = lm.enhance_t2v(user_prompt, seed=seed,
+                                               system_prompt=augmented_sys)
+                else:
+                    enhanced = lm.enhance_i2v(user_prompt, seed=seed,
+                                               system_prompt=augmented_sys)
+                # Post-hoc safety: case-exact restore for any preserve token
+                # that Gemma still managed to mutate. Catches "Bizarrotrn" →
+                # restore "bizarrotrn".
+                for tok in preserve_tokens:
+                    if not tok:
+                        continue
+                    if tok in enhanced:
+                        continue  # already case-exact, no work
+                    # Case-insensitive locate + replace with case-exact token.
+                    import re
+                    pat = re.compile(re.escape(tok), re.IGNORECASE)
+                    new_enhanced, n = pat.subn(tok, enhanced)
+                    if n > 0:
+                        enhanced = new_enhanced
+                        restored.append(tok)
+                if restored:
+                    emit({"event": "log",
+                          "line": f"  [enhance] restored case-exact trigger(s): {', '.join(restored)}"})
             elapsed = round(time.time() - t0, 2)
             _last_activity = time.time()
             emit({

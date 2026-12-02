@@ -398,6 +398,7 @@ def get_image_engine_status(h, parsed) -> None:
         out.extend(P.ph3image_engine_rows())
         out.extend(P.h3image_engine_rows())
         out.extend(P.h3restyle_engine_rows())
+        out.extend(P.ming_engine_rows())
         h._json({"engines": out,
                  "host_ram_gb": int(round(float(P.SYSTEM_RAM_GB or 0)))})
     except Exception as exc:                                # noqa: BLE001
@@ -508,6 +509,22 @@ def post_h3_flex_turbo_install(h, path, qs, ctype) -> None:
         return
     h._json(result, 202)
 
+# ====== Hailuo H3 · the two Pro drafts (Fast draft, Ultra-fast draft) - download the add-on
+# at the pinned revision + sha256 the Pro add-on names (never re-hosted). Pro only.
+@post("/h3/drafts/install")
+def post_h3_drafts_install(h, path, qs, ctype) -> None:
+    P.h3_status_invalidate()
+    _lic = P.licence_refusal_for("h3")
+    if _lic:
+        h._json(_lic, 451); return
+    result = P._h3_install_drafts(P.push)
+    if not result.get("ok"):
+        h._json(result, 402 if result.get("pro_required") else
+                503 if result.get("pro_setup") else
+                409 if "active" in result.get("error", "") else 400)
+        return
+    h._json(result, 202)
+
 # ====== Hailuo H3 · References (Pro) - fetch MiniMax H3's reference model and its speed adapter
 # at the pinned revisions the Pro add-on names (never re-hosted), build the 8-bit pack locally.
 @post("/h3/references/install")
@@ -549,6 +566,12 @@ def post_image_h3image_install(h, path, qs, ctype) -> None:
     _lic = P.licence_refusal_for(P.H3IMAGE_LICENCE_KEY)
     if _lic:
         h._json(_lic, 451); return
+    # A picture-only install also fetches the shared H3 text encoder (a MiniMax H3 Model
+    # Derivative): the H3 licence screen first, like P-H3-Image and Restyle.
+    if P.h3_text_paths()["missing"]:
+        _lic = P.licence_refusal_for("h3")
+        if _lic:
+            h._json(_lic, 451); return
     result = P._h3image_install(P.push)
     if not result.get("ok"):
         h._json(result, 409 if "active" in result.get("error", "") else 400)
@@ -570,6 +593,17 @@ def post_image_h3restyle_install(h, path, qs, ctype) -> None:
         h._json(result, 409 if "active" in result.get("error", "") else 400)
         return
     h._json(result, 202)
+
+
+# ====== Images lane · Ming-Image-0.2-Design (inclusionAI, MIT) - fetch the 18 pinned MLX weight
+# files directly from Hugging Face (with China mirror fallback, verified by exact size + SHA-256).
+@post("/image/ming/install")
+def post_image_ming_install(h, path, qs, ctype) -> None:
+    result = P._ming_install(P.push)
+    if not result.get("ok"):
+        h._json(result, 409 if "active" in result.get("error", "") else 400)
+        return
+    h._json(result, 202 if result.get("started") else 200)
 
 
 # Image-engine config (pluggable: mock | bfl).
@@ -878,12 +912,10 @@ def post_image_generate(h, path, qs, ctype) -> None:
     for r in refs_in:
         if not isinstance(r, str) or not r.strip():
             h._json({"error": "each ref must be a non-empty path"}, 400); return
-        r = P.normalize_pasted_path(r)
-        rp = P.Path(r)
-        if not rp.is_absolute():
-            rp = (P.UPLOADS / r).resolve()
-        else:
-            rp = rp.resolve()
+        try:
+            r, rp = P._resolve_image_ref_path(r)
+        except OSError:
+            h._json({"error": f"ref image not found: {r}"}, 404); return
         # A picture outside uploads/outputs (Desktop, Downloads, an old
         # library) used to be refused here with "ref path not under
         # uploads/outputs" (H15: 6 failed renders on 4 Macs). Like every
@@ -907,11 +939,21 @@ def post_image_generate(h, path, qs, ctype) -> None:
         cfg = P._build_image_engine_config(engine_override, form=payload)
     except ValueError as e:
         h._json({"error": str(e)}, 400); return
+    _min_ref = P.image_min_refs_refusal(cfg, refs_resolved)
+    if _min_ref:
+        h._json({"error": _min_ref, "code": "image_refs"}, 400); return
     # 4.19.8: a non-commercial image model (Ideogram 4, FLUX.1 Krea [dev],
     # Bria FIBO) runs only after its licence screen was accepted on this Mac.
     _lic = P.licence_refusal_for(P.model_licences.licence_for_image_cfg(cfg))
     if _lic:
         h._json(_lic, 451); return
+    # The same rule as the queue: a picture model that is not on this Mac is an
+    # offer with its size, never a silent download inside this request. The
+    # caller says yes with "download_ok": true and sends it again.
+    _missing = P.image_model_refusal({**payload, "mode": "image", "engine_override": engine_override,
+                                      "download_ok": bool(payload.get("download_ok"))})
+    if _missing:
+        h._json(_missing, 400); return
 
     if cfg.kind == "flux3":
         try:
