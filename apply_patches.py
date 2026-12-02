@@ -510,8 +510,8 @@ def install_arabic_catalog(version_dir: Path):
     dst_dir = version_dir / "i18n" / "studio"
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst = dst_dir / "ar.json"
-    if src.resolve() == dst.resolve():
-        print(f"[=] Arabic catalog already in place at {dst}")
+    if dst.is_file() and dst.stat().st_size >= src.stat().st_size:
+        print(f"[=] Arabic catalog already up to date at {dst}")
         return True
     shutil.copyfile(src, dst)
     print(f"[+] Installed Arabic catalog to {dst}")
