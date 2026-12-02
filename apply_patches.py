@@ -517,6 +517,173 @@ def install_arabic_catalog(version_dir: Path):
     print(f"[+] Installed Arabic catalog to {dst}")
     return True
 
+def patch_storyboard_arabic(version_dir: Path):
+    """Re-apply Arabic dialogue & natural speech support to storyboard_planner.py."""
+    path = version_dir / "storyboard_planner.py"
+    if not path.is_file():
+        print(f"[-] {path} not found")
+        return False
+    content = path.read_text(encoding="utf-8")
+    changed = False
+
+    helper = r'''def _detect_arabic_brief(concept: str, style: str = "", must: Iterable[str] = ()) -> Tuple[bool, str]:
+    """Detect if the brief requests Arabic and resolve any specified dialect."""
+    text = " ".join([str(concept or ""), str(style or "")] + [str(m) for m in (must or [])])
+    is_ar = bool(re.search(r'[\u0600-\u06FF]', text))
+    lower = text.lower()
+    dialect = "Arabic"
+    if any(k in text for k in ["أردني", "أردنية", "الاردن", "الاردنية", "اردني", "اردنية"]) or "jordanian" in lower:
+        dialect = "Jordanian Arabic (عامية أردنية)"
+        is_ar = True
+    elif any(k in text for k in ["شامي", "شامية", "سوري", "لبناني", "فلسطيني"]) or any(k in lower for k in ["levantine", "syrian", "lebanese", "palestinian"]):
+        dialect = "Levantine Arabic (لهجة شامية)"
+        is_ar = True
+    elif any(k in text for k in ["مصري", "مصرية"]) or "egyptian" in lower:
+        dialect = "Egyptian Arabic (لهجة مصرية)"
+        is_ar = True
+    elif any(k in text for k in ["خليجي", "خليجية", "سعودي", "سعودية", "إماراتي"]) or any(k in lower for k in ["gulf", "saudi", "khaliji"]):
+        dialect = "Gulf Arabic (لهجة خليجية)"
+        is_ar = True
+    elif is_ar or "arabic" in lower or "عربي" in text or "عربية" in text:
+        dialect = "Arabic (عربي)"
+        is_ar = True
+    return is_ar, dialect
+
+
+'''
+    if "def _detect_arabic_brief(" not in content:
+        anchor = "def _build_system_prompt("
+        if anchor in content:
+            content = content.replace(anchor, helper + anchor, 1)
+            changed = True
+        else:
+            print(f"[!] storyboard_planner.py: _build_system_prompt anchor missing")
+
+    old_sig = ('def _build_system_prompt(engine_hint: str, has_characters: bool,\n'
+               '                         allow_hidden: bool = False) -> str:\n'
+               '    dialect = """')
+    new_sig = ('def _build_system_prompt(engine_hint: str, has_characters: bool,\n'
+               '                         allow_hidden: bool = False,\n'
+               '                         arabic_mode: bool = False,\n'
+               '                         dialect: str = "Arabic") -> str:\n'
+               '    h3_dialect_doc = """')
+    if old_sig in content:
+        content = content.replace(old_sig, new_sig, 1)
+        content = content.replace("        parts.append(dialect)\n",
+                                  "        parts.append(h3_dialect_doc)\n", 1)
+        changed = True
+
+    ar_lines = [
+        '    if arabic_mode:',
+        '        parts.append("""\\',
+        'ARABIC DIALOGUE & NATURAL SPEECH ARTICULATION LAWS (مخارج الحروف والشفاه وحركة النطق الطبيعية):',
+        '1. STORY FIDELITY & CHARACTERS:',
+        '   - When the concept requests a specific story (such as "ليلى والذئب" / Little Red Riding Hood):',
+        '     You MUST depict the true classic story! Feature Little Red Riding Hood with her red hooded cloak and basket of treats, the sunlit forest path with towering trees, and the cunning Wolf (الذئب) lurking among the trees. Never replace it with an unrelated modern domestic scene (like playing with toys in an apartment)!',
+        '2. AUTHENTIC ARABIC DIALOGUE:',
+        '   - Spoken dialogue lines MUST be wrapped in `<d>[Arabic] ...</d>` written in genuine Arabic script in %s.',
+        '   - Write natural colloquial phrasing (e.g. عامية أردنية: الذئب: <d>[Arabic] وين رايحة يا حلوة بهالغابة لحالك؟</d> - ليلى: <d>[Arabic] رايحة عند دار ستي، دير بالك تقرب علي!</d>).',
+        '   - Concise spoken lines: 3 to 7 words per 5-second shot for natural pacing.',
+        '   - NEVER write English words or transliteration inside `<d>`.',
+        '3. PHONEME ARTICULATION & NATURAL LIP-SYNC (مخارج الحروف والشفاه تتماشى مع اللفظ):',
+        '   - In the visual description OUTSIDE the `<d>` tag, describe the speaker\'s vocal delivery and realistic mouth/lip articulation:',
+        '     "The speaker, with a clear, authentic Arabic voice (S1), their lips and mouth articulating each Arabic syllable and letter naturally with synchronized lip movements and clear pronunciation, says: <d>[Arabic] ...</d>. Exactly as the voice stops speaking, the jaw ceases motion and the mouth settles into a natural closed rest."',
+        '   - This directs the video engine to render realistic lip movements matching the spoken Arabic words, with no unnatural lingering mouth motion.',
+        '""" % dialect)',
+    ]
+    ar_block = "\n".join(ar_lines) + "\n"
+    if "ARABIC DIALOGUE & NATURAL SPEECH ARTICULATION LAWS" not in content:
+        ret = '    return "\\n".join(parts)\n'
+        if ret in content:
+            content = content.replace(ret, ar_block + ret, 1)
+            changed = True
+
+    user_anchor = '    lines = ["BRIEF", "", "CONCEPT: %s" % concept.strip(), "", "SHOT COUNT: exactly %d shots." % n_shots]\n'
+    user_block = ('    is_ar, dialect = _detect_arabic_brief(concept, style, must_include)\n'
+                  '    if is_ar:\n'
+                  '        lines += [\n'
+                  '            "",\n'
+                  '            "STORY FIDELITY: When the concept is a known story or fable (e.g. \'ليلى والذئب\' / Little Red Riding Hood):",\n'
+                  '            "  Depict the true story with Little Red Riding Hood in her red cloak carrying her basket, the enchanted forest path, and the wolf.",\n'
+                  '            "  DO NOT invent an unrelated modern room/toy scene.",\n'
+                  '            "",\n'
+                  '            "DIALOGUE LANGUAGE & DIALECT: %s." % dialect,\n'
+                  '            "- Spoken dialogue MUST be written in genuine Arabic script inside `<d>[Arabic] ...</d>` tags.",\n'
+                  '            "- Use natural, expressive conversational phrasing in %s." % dialect,\n'
+                  '            "- Describe the speaker\'s mouth and lip articulation matching the spoken Arabic letters/phonemes.",\n'
+                  '            "- NEVER write English dialogue inside `<d>` for an Arabic story."\n'
+                  '        ]\n')
+    if user_anchor in content and "DIALOGUE LANGUAGE & DIALECT:" not in content:
+        content = content.replace(user_anchor, user_anchor + user_block, 1)
+        changed = True
+
+    old_system = '    system = _build_system_prompt(engine, bool(cast), allow_hidden)\n'
+    new_system = ('    is_ar, dialect = _detect_arabic_brief(concept, style, must)\n'
+                  '    system = _build_system_prompt(engine, bool(cast), allow_hidden,\n'
+                  '                                  arabic_mode=is_ar, dialect=dialect)\n')
+    if old_system in content:
+        content = content.replace(old_system, new_system, 1)
+        changed = True
+
+    old_conv = '        return "%s<d>[English] %s</d>" % (m.group(1), m.group(2).strip())\n'
+    new_conv = ('        content = m.group(2).strip()\n'
+                '        lang = "Arabic" if re.search(r\'[\\u0600-\\u06FF]\', content) else "English"\n'
+                '        return "%s<d>[%s] %s</d>" % (m.group(1), lang, content)\n')
+    if old_conv in content:
+        content = content.replace(old_conv, new_conv, 1)
+        changed = True
+
+    old_re = 'r"^(?:BEAT\\b|[A-Z][A-Za-z0-9 _\\\'()-]{0,30}:)"'
+    new_re = 'r"^(?:BEAT\\b|[\\w\\u0600-\\u06FF][\\w\\u0600-\\u06FF _\\\'()-]{0,30}:)"'
+    if old_re in content:
+        content = content.replace(old_re, new_re, 1)
+        changed = True
+
+    old_re_comment = ('# The class carries parentheses so a sung attribution — NAME (sings): "..." —\n'
+                      '# survives the filter; without them every lyric line was silently dropped.\n')
+    new_re_comment = '# Supports English and Arabic names (e.g. ليلى: or الذئب:).\n'
+    if old_re_comment in content:
+        content = content.replace(old_re_comment, new_re_comment, 1)
+        changed = True
+
+    old_doc = '    """Rewrap prose-quoted lines as <d>[English] ...</d>. Returns (text, count)."""\n'
+    new_doc = '    """Rewrap prose-quoted lines as <d>[Language] ...</d>. Returns (text, count)."""\n'
+    if old_doc in content:
+        content = content.replace(old_doc, new_doc, 1)
+        changed = True
+
+    sp_anchor = ('    lines = ["CONCEPT: %s" % (concept or "").strip(), "",\n'
+                 '             "LENGTH: about %d beats." % max(6, min(14, n_shots))]\n'
+                 '    if cast:\n')
+    sp_block = ('    is_ar, dialect = _detect_arabic_brief(concept, style, must_include)\n'
+                '    if is_ar:\n'
+                '        lines += [\n'
+                '            "",\n'
+                '            "STORY FIDELITY & LANGUAGE REQUIREMENT:",\n'
+                '            "- If the concept is a known story or fable (e.g. \'ليلى والذئب\' / Little Red Riding Hood):",\n'
+                '            "  You MUST write the scene faithfully about that story: Little Red Riding Hood (ليلى) in her red cloak meeting the Wolf (الذئب) in the forest.",\n'
+                '            "  Do NOT replace it with an unrelated domestic scene.",\n'
+                '            "- DIALOGUE LANGUAGE: ALL dialogue lines MUST be written in genuine Arabic script in %s." % dialect,\n'
+                '            "- Spoken lines must use authentic natural dialect phrasing (e.g. عامية أردنية طبيعية).",\n'
+                '            "- Format: NAME: \\"line in Arabic\\" (e.g. الذئب: \\"وين رايحة يا حلوة بهالغابة؟\\").",\n'
+                '            "- NEVER write English dialogue lines."\n'
+                '        ]\n')
+    if sp_anchor in content and "STORY FIDELITY & LANGUAGE REQUIREMENT:" not in content:
+        content = content.replace(
+            sp_anchor,
+            '    lines = ["CONCEPT: %s" % (concept or "").strip(), "",\n'
+            '             "LENGTH: about %d beats." % max(6, min(14, n_shots))]\n'
+            + sp_block +
+            '    if cast:\n', 1)
+        changed = True
+
+    if changed:
+        path.write_text(content, encoding="utf-8")
+        print(f"[+] Patched storyboard_planner.py (Arabic dialogue & speech)")
+    else:
+        print(f"[=] storyboard_planner.py Arabic dialogue already present")
+    return True
+
 def main():
     target = sys.argv[1] if len(sys.argv) > 1 else "/Users/mk/Library/Application Support/Phosphene/app/current"
     target_path = Path(target).resolve()
@@ -534,6 +701,7 @@ def main():
     patch_queue_js(target_path)
     patch_i18n_py(target_path)
     patch_routes_models(target_path)
+    patch_storyboard_arabic(target_path)
     install_arabic_catalog(target_path)
 
     print(f"[✔] All patches applied to {target_path.name}")
